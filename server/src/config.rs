@@ -15,6 +15,7 @@ pub struct Config {
     pub allowed_hosts: HashSet<String>,
     pub result_hosts: HashSet<String>,
     pub concurrency: usize,
+    pub default_count_limit: i64,
     pub cipher: Aes256Gcm,
 }
 impl Config {
@@ -52,6 +53,16 @@ impl Config {
                 .map(|value| value.trim().to_lowercase())
                 .collect()
         };
+        let default_count_limit = read("NEWPHOTO_QUOTA_DEFAULT_COUNT", "100")
+            .parse::<i64>()
+            .ok()
+            .filter(|limit| (0..=crate::quota::MAX_UNITS).contains(limit))
+            .with_context(|| {
+                format!(
+                    "NEWPHOTO_QUOTA_DEFAULT_COUNT must be an integer from 0 to {}",
+                    crate::quota::MAX_UNITS
+                )
+            })?;
         Ok(Self {
             database_url: std::env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             bind: read("NEWPHOTO_BIND", "127.0.0.1:8080"),
@@ -64,6 +75,7 @@ impl Config {
             concurrency: read("NEWPHOTO_TASK_CONCURRENCY", "2")
                 .parse::<usize>()?
                 .clamp(1, 8),
+            default_count_limit,
             cipher: Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid key"))?,
         })
     }

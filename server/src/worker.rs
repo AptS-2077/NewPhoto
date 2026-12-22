@@ -119,7 +119,12 @@ async fn finish(
     message: &str,
     _started: Instant,
 ) -> ApiResult<()> {
-    sqlx::query("UPDATE tasks SET status=$1,message=$2,ended_at=now(),execution_ms=GREATEST(0,(extract(epoch FROM(now()-started_at))*1000)::bigint),total_ms=GREATEST(0,(extract(epoch FROM(now()-created_at))*1000)::bigint),error_code=CASE $1 WHEN 'submission_unknown' THEN 'SUBMISSION_UNKNOWN' WHEN 'result_unavailable' THEN 'RESULT_UNAVAILABLE' ELSE NULL END,lease_until=NULL,lease_token=NULL WHERE id=$3").bind(status).bind(message).bind(id).execute(&app.pool).await?;
+    let mut transaction = app.pool.begin().await?;
+    sqlx::query("UPDATE tasks SET status=$1,message=$2,ended_at=now(),execution_ms=GREATEST(0,(extract(epoch FROM(now()-started_at))*1000)::bigint),total_ms=GREATEST(0,(extract(epoch FROM(now()-created_at))*1000)::bigint),error_code=CASE $1 WHEN 'submission_unknown' THEN 'SUBMISSION_UNKNOWN' WHEN 'result_unavailable' THEN 'RESULT_UNAVAILABLE' ELSE NULL END,lease_until=NULL,lease_token=NULL WHERE id=$3").bind(status).bind(message).bind(id).execute(&mut *transaction).await?;
+    if status == "failed" {
+        crate::quota::refund_failed(&mut transaction, id).await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 async fn stage(app: &App, id: Uuid, status: &str, message: &str) -> ApiResult<()> {
