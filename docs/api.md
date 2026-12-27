@@ -22,14 +22,18 @@
 | GET | /tasks/{id} | `{task,server_now}`；含状态、生成图、按提交顺序排列的参考图和上游用量 |
 | GET | /tasks/{id}/upstream-requests | 各阶段脱敏 HTTP 记录 |
 | GET | /images | 生成结果；与任务相同的读取规则 |
+| GET | /usage | 本人本周期配额，见“生成配额” |
 | GET | /assets/{id}/preview?thumb=true | 授权图片/缩略图；禁止静态旁路 |
 | GET | /assets/{id}/download | 下载权限；正确图片 Content-Type、attachment 文件名 |
 | GET/POST | /admin/users | 管理员列表/创建用户 |
 | GET/PATCH/DELETE | /admin/users/{id} | 详情、原子修改授权、软删除 |
 | POST | /admin/users/{id}/reset-password | `{password,revision}`；撤销目标所有会话 |
+| GET | /admin/quotas | 全部用户的配额与用量；`search` 匹配用户名、显示名或用户 ID，另返回 `server_now` |
+| PUT | /admin/users/{id}/quota | `{count_period_limit,count_period?,metering_mode?}`；设定长期上限 |
+| POST | /admin/users/{id}/quota/grant | `{amount,reason}`；仅为本周期追加次数 |
 | GET/POST | /admin/models | 管理员列表/创建模型 |
 | GET/PATCH/DELETE | /admin/models/{id} | 详情、修改、软删除；密钥仅 has_secret 和掩码 |
-| POST | /admin/models/{id}/test | 与创建任务同结构，加 `confirm_cost:true`，正常任务链路 |
+| POST | /admin/models/{id}/test | 与创建任务同结构，加 `confirm_cost:true`，正常任务链路，不扣配额 |
 | GET/PATCH | /admin/settings | 管理员读取或更新图生图开关和单张大小上限，PATCH 需 `revision` |
 | GET | /admin/plugins | 包信息、期望/生效状态、注册表版本 |
 | POST | /admin/plugins/install | multipart `package`，无认证入口另需 `approve_no_auth=true` |
@@ -37,7 +41,7 @@
 | POST | /admin/registry/refresh | 指定变更原子发布；见下文 |
 
 普通用户读他人资源 404；缺少功能权限 403；无有效会话 401。
-管理员读取他人记录或全站列表写审计。管理写操作需 revision。
+管理员读取他人记录或全站列表写审计。管理写操作需 revision；两个配额写接口例外，由数据库行锁串行并在审计中记录旧值与新值。
 
 ## 列表与错误
 
@@ -109,6 +113,40 @@ SUBMISSION_UNKNOWN、RESULT_UNAVAILABLE。任务详情的 `error_code` 保存终
 submission_unknown 或 result_unavailable。可能已经提交时禁止自动重发；
 已有完整持久回执只恢复解码/下载/入库。未提交任务在权限/账号/模型/密钥
 失效后终止。浏览器前台每 2 秒轮询、后台每 10 秒、终态停止。
+
+## 生成配额
+
+每位用户每个 UTC 自然月可创建的任务数有上限，周期边界取数据库时钟。默认上限由
+`NEWPHOTO_QUOTA_DEFAULT_COUNT` 配置（0–1000000，未设置时为 100），修改后重启生效，
+只影响管理员未单独设定过的用户。管理员自己的普通任务同样计数。
+
+`metering_mode` 取值 `count` 或 `tokens`，两者互斥。V1 只支持 `count`，`tokens` 为保留值。
+
+```json
+{"metering_mode":"count","field":"count","used":3,"limit":15,"base_limit":10,"granted":5,"period":"month","resets_at":"2027-01-01T00:00:00Z"}
+```
+
+`limit` 是本周期实际可用上限，等于长期上限 `base_limit` 加本周期增发 `granted`。
+`metering_mode` 为 `tokens` 时，`used`、`limit`、`base_limit` 和 `granted` 为 null。
+
+- 一次任务计 1 次，扣减与任务创建在同一事务。幂等回放不重复扣减，被拒绝的请求不产生任务。
+- 扣减、修改上限与增发先锁定同一用户，再按数据库时间确定 UTC 月份。任务创建时间和扣减周期取自同一时刻，跨月等待锁的请求按获锁后的时间计入。
+- 只有 `failed` 退还，每个任务最多一次，退回创建时所属的周期。`submission_unknown` 和
+  `result_unavailable` 时上游可能已执行，不退还。
+- 任务的 `quota_period_start` 是扣减所属周期，为空表示未计配额；`quota_refunded_at` 是退还时间。
+- 管理员的修改和增发对下一次请求立即生效。增发随周期结束失效，不改变 `base_limit`。
+- 生成页在前台时随现有的 15 秒轮询刷新用量，额度恢复后自动重新检查提交条件，无需重载页面。
+- 新上限加本周期增发后不得低于已用量。`amount` 须为正整数，`reason` 必填且不超过 500 字符。
+- 审计类别为 `quota.update` 和 `quota.grant`，与额度变更在同一事务写入 `audit_logs`。
+
+| 配额错误码 | HTTP | 含义 |
+|---|---|---|
+| `QUOTA_COUNT_EXCEEDED` | 429 | 本周期次数已用完 |
+| `QUOTA_METERING_NOT_IMPLEMENTED` | 501 | 用户的计量方式尚未开放，不会按次数处理 |
+| `QUOTA_METERING_UNSUPPORTED` | 400 | 管理员提交了 `tokens`，或向该类用户增发 |
+| `QUOTA_LIMIT_BELOW_USED` | 409 | 新的可用上限低于已用量 |
+
+前两个错误的 `error.details` 与 `/usage` 结构相同；`QUOTA_LIMIT_BELOW_USED` 返回 `used` 和 `granted`。
 
 ## 用户与模型写入
 

@@ -2,6 +2,7 @@ use crate::{
     admin::ListQuery,
     auth::{Auth, audit, hash},
     error::{ApiError, ApiResult, reject_unknown, text},
+    quota,
     state::App,
     storage,
 };
@@ -30,13 +31,15 @@ pub async fn create(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    create_inner(&app, &auth, &headers, body).await
+    create_inner(&app, &auth, &headers, body, true).await
 }
-pub async fn create_inner(
+/// `metered` 为 false 时不扣用户配额，仅用于管理员的模型测试。
+async fn create_inner(
     app: &App,
     auth: &Auth,
     headers: &HeaderMap,
     body: Value,
+    metered: bool,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     auth.user.require("image.generate")?;
     auth.user.require("task.read_own")?;
@@ -291,11 +294,24 @@ pub async fn create_inner(
             return Err(ApiError::missing());
         }
     }
+    let charge = if metered {
+        Some(
+            quota::consume(
+                &mut transaction,
+                auth.user.id,
+                app.config.default_count_limit,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO tasks(id,user_id,idempotency_key,request_hash,request,model_id,model_snapshot,entry_snapshot,registry_revision,status,parent_task_id,mode,\"references\") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'queued',$10,$11,$12)")
+    sqlx::query("INSERT INTO tasks(id,user_id,idempotency_key,request_hash,request,model_id,model_snapshot,entry_snapshot,registry_revision,status,parent_task_id,mode,\"references\",quota_period_start,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'queued',$10,$11,$12,$13,COALESCE($14,now()))")
         .bind(id).bind(auth.user.id).bind(key).bind(request_hash).bind(body).bind(model_id)
         .bind(model).bind(json!(entry)).bind(snapshot.revision).bind(parent).bind(mode)
-        .bind(json!(references)).execute(&mut *transaction).await?;
+        .bind(json!(references)).bind(charge.as_ref().map(|c| c.period_start))
+        .bind(charge.map(|c| c.created_at)).execute(&mut *transaction).await?;
     for (position, reference) in references.iter().enumerate() {
         sqlx::query("INSERT INTO task_reference_assets(task_id,asset_id,position,weight) VALUES($1,$2,$3,$4)")
             .bind(id).bind(reference.id).bind(position as i16).bind(reference.weight)
@@ -404,5 +420,5 @@ pub async fn test_model(
     }
     body.as_object_mut().unwrap().remove("confirm_cost");
     body["model_config_id"] = json!(id);
-    create_inner(&app, &auth, &headers, body).await
+    create_inner(&app, &auth, &headers, body, false).await
 }

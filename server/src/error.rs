@@ -11,6 +11,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub details: Option<Value>,
 }
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
@@ -18,6 +19,13 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            details: None,
+        }
+    }
+    pub fn with_details(self, details: Value) -> Self {
+        Self {
+            details: Some(details),
+            ..self
         }
     }
     pub fn validation(message: impl Into<String>) -> Self {
@@ -43,7 +51,11 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error":{"code":self.code,"message":self.message,"request_id":format!("req_{}",Uuid::new_v4()),"field_errors":[]}}))).into_response()
+        let mut error = json!({"code":self.code,"message":self.message,"request_id":format!("req_{}",Uuid::new_v4()),"field_errors":[]});
+        if let Some(details) = self.details {
+            error["details"] = details;
+        }
+        (self.status, Json(json!({"error":error}))).into_response()
     }
 }
 impl From<sqlx::Error> for ApiError {

@@ -4,6 +4,7 @@ mod config;
 mod error;
 mod net;
 mod plugins;
+mod quota;
 mod registry;
 mod state;
 mod storage;
@@ -18,7 +19,7 @@ use axum::{
     http::HeaderValue,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand};
@@ -221,6 +222,7 @@ async fn main() -> Result<()> {
         .route("/tasks/{id}", get(tasks::detail))
         .route("/tasks/{id}/upstream-requests", get(tasks::upstream))
         .route("/images", get(tasks::images))
+        .route("/usage", get(quota::usage))
         .route("/admin/users", get(admin::users).post(admin::create_user))
         .route(
             "/admin/settings",
@@ -236,6 +238,9 @@ async fn main() -> Result<()> {
             "/admin/users/{id}/reset-password",
             post(admin::reset_password),
         )
+        .route("/admin/quotas", get(quota::list))
+        .route("/admin/users/{id}/quota", put(quota::set_limit))
+        .route("/admin/users/{id}/quota/grant", post(quota::grant))
         .route(
             "/admin/models",
             get(admin::models).post(admin::create_model),

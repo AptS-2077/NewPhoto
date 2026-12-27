@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -280,6 +280,16 @@ pub async fn audit(
     category: &str,
     detail: Value,
 ) -> ApiResult<()> {
+    audit_with(&app.pool, actor, target, category, detail).await
+}
+/// 供需要与业务写入同一事务提交的审计使用。
+pub async fn audit_with(
+    executor: impl PgExecutor<'_>,
+    actor: Uuid,
+    target: impl ToString,
+    category: &str,
+    detail: Value,
+) -> ApiResult<()> {
     sqlx::query(
         "INSERT INTO audit_logs(id,actor_id,target,category,detail) VALUES($1,$2,$3,$4,$5)",
     )
@@ -288,7 +298,7 @@ pub async fn audit(
     .bind(target.to_string())
     .bind(category)
     .bind(detail)
-    .execute(&app.pool)
+    .execute(executor)
     .await?;
     Ok(())
 }

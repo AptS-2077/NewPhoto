@@ -1,8 +1,9 @@
-const state = { user: null, csrf: '', epoch: 0, route: '', formats: [], models: [], registryRevision: 0, activeTask: null, references: [], legacyInput: null, imageInput: {}, uploadPending: false, page: {}, rows: {}, poll: null, registryPoll: null, generationKey: '', generationBody: '', modelTest: false, generateLoad: 0 };
+const state = { user: null, csrf: '', epoch: 0, route: '', formats: [], models: [], registryRevision: 0, activeTask: null, references: [], legacyInput: null, imageInput: {}, uploadPending: false, page: {}, rows: {}, poll: null, registryPoll: null, generationKey: '', generationBody: '', modelTest: false, generateLoad: 0, usage: null };
 const pending = new WeakSet();
+let usageLoad = 0;
 const terminal = new Set(['succeeded', 'failed', 'submission_unknown', 'result_unavailable']);
 const statusNames = { queued: '排队中', preparing: '准备中', submitting: '等待上游', saving: '保存成果', succeeded: '已完成', failed: '失败', submission_unknown: '结果待确认', result_unavailable: '成果不可获取' };
-const pageNames = { '/generate': '图片生成', '/tasks': '生成任务', '/images': '图片记录', '/account': '个人信息', '/admin/models': '模型管理', '/admin/users': '用户管理', '/admin/plugins': '插件管理' };
+const pageNames = { '/generate': '图片生成', '/tasks': '生成任务', '/images': '图片记录', '/account': '个人信息', '/admin/models': '模型管理', '/admin/users': '用户管理', '/admin/quotas': '配额管理', '/admin/plugins': '插件管理' };
 const permissionNames = { 'image.generate': '图片生成 / 编辑', 'task.read_own': '查看本人任务与图片', 'asset.download_own': '下载本人图片' };
 const find = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
@@ -42,6 +43,26 @@ async function busy(target, operation) {
   for (const [control] of previous) { control.disabled = true; control.textContent = '处理中…'; }
   try { return await operation(); } finally { pending.delete(target); for (const [control, disabled, label] of previous) { control.disabled = disabled; control.textContent = label; } }
 }
+const quotaModes = { count: { label: '按次数', unit: '次' }, tokens: { label: '按 token', unit: 'token' } };
+const quotaUnit = field => quotaModes[field]?.unit || '';
+const quotaWarningRatio = 0.8;
+const quotaMessages = {
+  QUOTA_COUNT_EXCEEDED: usage => `本周期额度已用完（${usage.used} / ${usage.limit} ${quotaUnit(usage.field)}），将于 ${timestamp(usage.resets_at)} 重置`,
+  QUOTA_METERING_NOT_IMPLEMENTED: () => '当前账号的计量方式尚未开放，暂时无法生成，请联系管理员',
+  QUOTA_METERING_UNSUPPORTED: () => '按 token 计量尚未开放，目前只支持按次数',
+  QUOTA_LIMIT_BELOW_USED: details => `可用上限不能低于本周期已用量 ${details.used}`,
+};
+function quotaMessage(error) { return error?.details ? quotaMessages[error.code]?.(error.details) : ''; }
+function quotaBlocker(usage) {
+  if (!usage) return '';
+  if (usage.metering_mode !== 'count') return quotaMessages.QUOTA_METERING_NOT_IMPLEMENTED();
+  const expired = new Date(usage.resets_at) <= new Date();
+  return !expired && usage.used >= usage.limit ? quotaMessages.QUOTA_COUNT_EXCEEDED(usage) : '';
+}
+function quotaCost(task) {
+  if (!task.quota_period_start) return '不计配额';
+  return `${task.quota_refunded_at ? '已退还' : '消耗'} 1 ${quotaUnit('count')}`;
+}
 async function api(path, options = {}) {
   const epoch = state.epoch;
   const headers = new Headers(options.headers || {});
@@ -55,7 +76,7 @@ async function api(path, options = {}) {
   try { result = await response.json(); } catch { throw new Error('服务器响应异常，请检查网络或服务状态'); }
   if (!response.ok) {
     if (response.status === 401 && !options.public) goLogin();
-    throw Object.assign(new Error(result.error?.message || `请求失败（HTTP ${response.status}）`), { status: response.status, code: result.error?.code });
+    throw Object.assign(new Error(quotaMessage(result.error) || result.error?.message || `请求失败（HTTP ${response.status}）`), { status: response.status, code: result.error?.code, details: result.error?.details });
   }
   return result;
 }
@@ -90,8 +111,9 @@ function confirmAction(title, message, label, operation) {
 }
 function resetPrivateState() {
   state.generateLoad += 1;
+  usageLoad += 1;
   state.epoch += 1; clearTimeout(state.poll); clearTimeout(state.registryPoll);
-  Object.assign(state, { user: null, csrf: '', models: [], formats: [], activeTask: null, references: [], legacyInput: null, imageInput: {}, rows: {}, page: {}, generationKey: '', generationBody: '', route: '', parentTask: null, uploadPending: false, modelTest: false });
+  Object.assign(state, { user: null, csrf: '', models: [], formats: [], activeTask: null, references: [], legacyInput: null, imageInput: {}, rows: {}, page: {}, generationKey: '', generationBody: '', route: '', parentTask: null, uploadPending: false, modelTest: false, usage: null });
   all('[id$="-content"]').filter(target => target.id !== 'modal-content').forEach(target => target.replaceChildren());
   all('#app-shell form').forEach(form => form.reset());
   all('#app-shell input[type=search]').forEach(control => { control.value = ''; });
@@ -100,7 +122,7 @@ function resetPrivateState() {
   for (const id of ['entry-select', 'model-select', 'size-select', 'generation-progress', 'reference-list']) find(`#${id}`).replaceChildren();
   renderGenerationModes(['t2i'], 't2i');
   for (const id of ['sidebar-name', 'sidebar-role', 'topbar-username', 'model-hint', 'entry-reason']) find(`#${id}`).textContent = '';
-  for (const id of ['generate-error', 'global-error']) errorText(find(`#${id}`));
+  for (const id of ['generate-error', 'global-error', 'generation-quota']) errorText(find(`#${id}`));
   find('#upload-status').textContent = '';
   delete find('#result-canvas').dataset.asset;
   find('#result-canvas').replaceChildren(node('div', { class: 'canvas-empty' }, node('h3', {}, '你的下一幅作品，从这里开始'), node('p', {}, '填写提示词并提交，结果会显示在这里。')));
@@ -141,7 +163,7 @@ async function loadPage(refreshIdentity = true) {
     document.title = `${pageNames[route] || '工作台'} · NewPhoto`;
     errorText(find('#global-error'));
     if (page === '/generate') await loadGenerate();
-    else if (page === '/account') loadAccount();
+    else if (page === '/account') await loadAccount();
     else if (page.startsWith('/admin/') || ['/tasks', '/images'].includes(page)) await loadList(page);
     schedulePolling();
   } catch (failure) { if (!failure.cancelled && state.user) errorText(find('#global-error'), failure.message); }
@@ -165,11 +187,13 @@ async function loadList(route, quiet = false) {
     const result = await api(`${route}?${query}`);
     if (state.route !== route) return;
     state.rows[route] = result.items;
+    if (name === 'quotas') find('#quotas-read-at').textContent = `数据读取时间：${timestamp(result.server_now)}`;
     if (name === 'plugins') find('#registry-label').textContent = `入口注册表 · revision ${result.registry_revision}`;
     if (!result.items.length) empty(target, query.get('search') ? '没有匹配的记录' : name === 'models' ? '尚未配置模型' : name === 'plugins' ? '尚未安装入口插件' : name === 'images' ? '还没有生成的图片' : name === 'tasks' ? '还没有生成任务' : '没有可显示的用户', name === 'models' ? '新增模型并完成授权后，用户才能生成图片。' : name === 'plugins' ? '两个内置入口已随应用提供；可在此安装受限声明式插件。' : '调整搜索条件，或开始一次新的创作。');
     else if (name === 'tasks') renderTasks(target, result.items);
     else if (name === 'images') renderImages(target, result.items);
     else if (name === 'users') renderUsers(target, result.items);
+    else if (name === 'quotas') renderQuotas(target, result.items);
     else if (name === 'models') renderModels(target, result.items);
     else renderPlugins(target, result.items);
     pagination(name, result);
@@ -177,7 +201,7 @@ async function loadList(route, quiet = false) {
 }
 function renderTasks(target, items) {
   const active = items.filter(item => !terminal.has(item.status)).length; find('#active-count').textContent = active; find('#active-count').hidden = !active;
-  table(target, ['任务 / 提示词', '模型', '状态', '已耗时', '最近上游返回', '创建时间', '操作'], items.map(item => [node('div', {}, node('span', { class: 'cell-title' }, item.request.prompt.slice(0, 24)), node('span', { class: 'cell-sub' }, `${item.username || '本人'} · ${modeLabel[item.mode || 't2i']}`), referenceStrip(item.reference_assets)), item.model_display_name, taskBadge(item.status), node('span', { 'data-elapsed-id': item.id, 'data-elapsed-base': item.elapsed_ms, 'data-elapsed-clock': performance.now(), 'data-elapsed-live': String(!terminal.has(item.status)) }, duration(item.elapsed_ms)), badge(httpLabel(item.latest_upstream), item.latest_upstream?.http_status >= 400 ? 'error' : ''), timestamp(item.created_at), node('div', { class: 'row-actions' }, button('详情', () => taskDetail(item.id)), button('再次生成', () => again(item), 'subtle'))]));
+  table(target, ['任务 / 提示词', '模型', '状态', '已耗时', '最近上游返回', '创建时间', '操作'], items.map(item => [node('div', {}, node('span', { class: 'cell-title' }, item.request.prompt.slice(0, 24)), node('span', { class: 'cell-sub' }, `${item.username || '本人'} · ${modeLabel[item.mode || 't2i']} · ${quotaCost(item)}`), referenceStrip(item.reference_assets)), item.model_display_name, taskBadge(item.status), node('span', { 'data-elapsed-id': item.id, 'data-elapsed-base': item.elapsed_ms, 'data-elapsed-clock': performance.now(), 'data-elapsed-live': String(!terminal.has(item.status)) }, duration(item.elapsed_ms)), badge(httpLabel(item.latest_upstream), item.latest_upstream?.http_status >= 400 ? 'error' : ''), timestamp(item.created_at), node('div', { class: 'row-actions' }, button('详情', () => taskDetail(item.id)), button('再次生成', () => again(item), 'subtle'))]));
 }
 function renderImages(target, items) {
   target.replaceChildren(node('div', { class: 'image-grid' }, items.map(item => node('article', { class: 'image-card' }, button(node('img', { src: `/api/v1/assets/${item.id}/preview?thumb=true`, alt: item.prompt || '生成结果', loading: 'lazy' }), () => imageDetail(item)), node('div', { class: 'image-card-content' }, node('strong', {}, item.model_display_name), node('p', {}, `${item.width} × ${item.height} · ${modeLabel[item.mode || 't2i']} · ${timestamp(item.created_at)}`), referenceStrip(item.reference_assets), node('div', { class: 'row-actions' }, button('查看任务', () => taskDetail(item.task_id)), downloadButton(item.id)))))));
@@ -189,7 +213,7 @@ async function taskDetail(id) {
   try {
     const [result, upstream] = await Promise.all([api(`/tasks/${id}`), api(`/tasks/${id}/upstream-requests`)]);
     const task = result.task;
-    const pairs = [['任务 ID', task.id], ['模式', modeLabel[task.mode || 't2i']], ['上游用量', task.usage ? Object.entries(task.usage).map(([key, amount]) => `${usageLabels[key]} ${amount}`).join(' · ') : '上游未提供'], ['状态', statusNames[task.status]], ['错误码', task.error_code], ['提示词', task.request.prompt], ['模型', task.model_display_name], ['创建时间', timestamp(task.created_at)], ['开始时间', timestamp(task.started_at)], ['结束时间', timestamp(task.ended_at)], ['排队耗时', duration(task.queue_ms)], ['执行耗时', duration(task.execution_ms)], ['总耗时', duration(task.total_ms ?? task.elapsed_ms)], ['显示时区', Intl.DateTimeFormat().resolvedOptions().timeZone], ['说明', task.message]];
+    const pairs = [['任务 ID', task.id], ['模式', modeLabel[task.mode || 't2i']], ['上游用量', task.usage ? Object.entries(task.usage).map(([key, amount]) => `${usageLabels[key]} ${amount}`).join(' · ') : '上游未提供'], ['状态', statusNames[task.status]], ['配额', quotaCost(task)], ['错误码', task.error_code], ['提示词', task.request.prompt], ['模型', task.model_display_name], ['创建时间', timestamp(task.created_at)], ['开始时间', timestamp(task.started_at)], ['结束时间', timestamp(task.ended_at)], ['排队耗时', duration(task.queue_ms)], ['执行耗时', duration(task.execution_ms)], ['总耗时', duration(task.total_ms ?? task.elapsed_ms)], ['显示时区', Intl.DateTimeFormat().resolvedOptions().timeZone], ['说明', task.message]];
     content.replaceChildren(node('dl', { class: 'detail-grid' }, pairs.flatMap(([name, value]) => [node('dt', {}, name), node('dd', {}, value || '—')])), node('h2', { class: 'section-divider' }, '上游通信记录'));
     if (task.reference_assets?.length) content.prepend(node('section', {}, node('h2', { class: 'section-divider' }, '参考图'), referenceStrip(task.reference_assets)));
     if (!upstream.items.length) content.append(node('p', { class: 'field-hint' }, '尚未发起上游请求。'));
@@ -250,7 +274,7 @@ async function loadGenerate(preserve = true, requestedMode = currentMode(), pref
   const previousEntry = find('#entry-select').value;
   const previousModel = find('#model-select').value;
   const previousSize = find('#size-select').value;
-  const formats = await api('/entry-formats');
+  const [formats] = await Promise.all([api('/entry-formats'), refreshUsage(false)]);
   if (load !== state.generateLoad || state.route !== '/generate') return;
   const query = new URLSearchParams(location.search);
   const requestedModel = state.user.role === 'admin' ? query.get('model') : null;
@@ -306,10 +330,31 @@ function renderSizes(previous = '') {
 function updateGenerateButton() {
   const control = find('#generate-submit');
   if (pending.has(find('#generate-form'))) return;
-  const reason = generationBlocker();
+  renderGenerationQuota();
+  const { reason, retry } = generationRequest();
   control.disabled = Boolean(reason);
   find('#generation-hint').textContent = reason || '图片由服务器保存 · 关闭页面不会取消任务';
+  if (retry && !state.modelTest) {
+    control.textContent = '重试上次提交';
+    find('#generation-hint').textContent = '上次提交结果未确认，使用原请求重试不会重复扣减额度';
+    return;
+  }
   control.textContent = state.modelTest ? '执行真实测试（可能计费）' : currentMode() === 'i2i' ? '开始图生图' : '开始生成';
+}
+function renderGenerationQuota() {
+  const target = find('#generation-quota');
+  const usage = state.modelTest ? null : state.usage;
+  target.hidden = !usage || usage.limit === null;
+  if (target.hidden) return;
+  target.textContent = `本周期已用 ${usage.used} / ${usage.limit} ${quotaUnit(usage.field)} · ${timestamp(usage.resets_at)} 重置`;
+  target.classList.toggle('quota-warning', usage.used >= usage.limit * quotaWarningRatio);
+}
+async function refreshUsage(render = true) {
+  const load = ++usageLoad;
+  const usage = await api('/usage');
+  if (load !== usageLoad || state.route !== '/generate') return;
+  state.usage = usage;
+  if (render) updateGenerateButton();
 }
 function referenceLimit(mode = currentMode()) {
   const modelLimit = activeModel()?.capabilities.max_input_bytes || 25 * mebibyte;
@@ -321,9 +366,31 @@ function referenceCompatible(asset, mode = currentMode()) {
   return asset.byte_size <= referenceLimit(mode) && capabilities?.input_mimes?.includes(asset.mime)
     && asset.width * asset.height <= (capabilities.max_pixels || 40000000);
 }
+function generationRequest() {
+  const quotaReason = state.modelTest ? '' : quotaBlocker(state.usage);
+  const reason = generationBlocker();
+  if (reason) return { reason: quotaReason || reason };
+  const model = activeModel();
+  const entry = activeEntry();
+  const mode = currentMode();
+  const body = { entry_format_id: entry.id, model_config_id: model.id, model_revision: model.revision, registry_revision: state.registryRevision, prompt: find('#prompt').value, output: { size: find('#size-select').value, count: 1 } };
+  if (mode === 'i2i') {
+    body.mode = 'i2i';
+    body.references = state.references.map(asset => entry.image_input.accepts_weights ? { id: asset.id, weight: asset.weight ?? 0.75 } : { id: asset.id });
+  } else if (mode === 'legacy') {
+    body.input_asset_ids = [state.legacyInput.id];
+  }
+  if (state.parentTask) body.parent_task_id = state.parentTask;
+  if (state.modelTest) body.confirm_cost = true;
+  const serialized = JSON.stringify(body);
+  // 仅允许未确认的原请求复用幂等键。服务端先查重，再对新任务校验额度。
+  const retry = Boolean(state.generationKey) && state.generationBody === serialized;
+  if (quotaReason && !(retry && state.usage.metering_mode === 'count')) return { reason: quotaReason };
+  return { path: state.modelTest ? `/admin/models/${model.id}/test` : '/tasks', serialized, retry };
+}
 function generationBlocker() {
   if (!can('image.generate')) return '当前账号没有生成权限';
-  if (!activeModel() || !find('#size-select').value) return '请选择一个可用模型和输出尺寸';
+  if (!activeEntry() || !activeModel() || !find('#size-select').value) return '请选择一个可用模型和输出尺寸';
   if (state.uploadPending) return '正在校验参考图';
   if (!find('#prompt').value.trim()) return '请输入提示词';
   const mode = currentMode();
@@ -363,13 +430,14 @@ function renderReferences() {
     if (target < 0 || target >= items.length) return;
     [items[index], items[target]] = [items[target], items[index]];
     renderReferences();
+    updateGenerateButton();
     find(`#reference-${offset < 0 ? 'up' : 'down'}-${target}`)?.focus();
   };
   find('#reference-list').replaceChildren(...items.map((asset, index) => {
     const value = node('output', {}, (asset.weight ?? 0.75).toFixed(2));
     const slider = config?.accepts_weights ? node('label', { class: 'reference-weight' }, '强度 ', value,
       node('input', { type: 'range', min: '0', max: '1', step: '0.01', value: asset.weight ?? 0.75, 'aria-label': `参考图 ${index + 1} 强度`,
-        onInput: event => { asset.weight = Number(event.target.value); value.value = asset.weight.toFixed(2); } })) : null;
+        onInput: event => { asset.weight = Number(event.target.value); value.value = asset.weight.toFixed(2); updateGenerateButton(); } })) : null;
     const move = (offset, label, direction) => node('button', { id: `reference-${direction}-${index}`, type: 'button', 'aria-label': label,
       disabled: index + offset < 0 || index + offset >= items.length, onClick: () => changeOrder(index, offset) }, label);
     const remove = button('移除', () => {
@@ -437,27 +505,34 @@ async function submitGeneration(event) {
   await busy(find('#generate-form'), async () => {
     errorText(find('#generate-error'));
     try {
-      if (!can('image.generate')) throw new Error('当前账号没有生成权限，请联系管理员');
-      const reason = generationBlocker();
+      const { reason, path, serialized, retry } = generationRequest();
       if (reason) throw new Error(reason);
-      const model = activeModel();
-      const entry = activeEntry();
-      const mode = currentMode();
-      const body = { entry_format_id: entry.id, model_config_id: model.id, model_revision: model.revision, registry_revision: state.registryRevision, prompt: find('#prompt').value, output: { size: find('#size-select').value, count: 1 } };
-      if (mode === 'i2i') {
-        body.mode = 'i2i';
-        body.references = state.references.map(asset => entry.image_input.accepts_weights ? { id: asset.id, weight: asset.weight ?? 0.75 } : { id: asset.id });
-      } else if (mode === 'legacy') {
-        body.input_asset_ids = [state.legacyInput.id];
+      if (!retry) {
+        state.generationKey = crypto.randomUUID();
+        state.generationBody = serialized;
       }
-      if (state.parentTask) body.parent_task_id = state.parentTask;
-      const serialized = JSON.stringify(body);
-      if (state.generationBody !== serialized) { state.generationBody = serialized; state.generationKey = crypto.randomUUID(); }
-      if (state.modelTest) body.confirm_cost = true;
-      const result = await api(state.modelTest ? `/admin/models/${model.id}/test` : '/tasks', { method: 'POST', headers: { 'Idempotency-Key': state.generationKey }, body: JSON.stringify(body) });
-      state.activeTask = result.task_id;
-      toast('任务已持久创建；关闭网页不会取消执行'); await pollActiveTask(); schedulePolling();
-    } catch (failure) { if (!failure.cancelled) errorText(find('#generate-error'), failure.message); }
+      const result = await api(path, { method: 'POST', headers: { 'Idempotency-Key': state.generationKey }, body: serialized });
+      // 收到创建确认后，同样的提示词再次提交也应是新任务。网络失败时保留原键供重试。
+      state.generationBody = ''; state.generationKey = '';
+      state.activeTask = result.task_id; state.activeTaskTerminal = false;
+      toast('任务已持久创建；关闭网页不会取消执行');
+      try {
+        await pollActiveTask();
+        if (!state.activeTaskTerminal) await refreshUsage();
+      } finally { schedulePolling(); }
+    } catch (failure) {
+      if (failure.cancelled) return;
+      if (failure.details?.metering_mode || (failure.status >= 400 && failure.status < 500 && failure.status !== 408)) {
+        state.generationBody = ''; state.generationKey = '';
+      }
+      if (failure.details?.metering_mode) {
+        // 失效提交前发出的用量请求。
+        usageLoad += 1;
+        state.usage = failure.details;
+        if (quotaBlocker(state.usage)) return;
+      }
+      errorText(find('#generate-error'), failure.message);
+    }
   });
   updateGenerateButton();
 }
@@ -469,16 +544,32 @@ async function pollActiveTask() {
     const asset = task.assets[0]; if (canvas.dataset.asset !== asset.id) { canvas.replaceChildren(node('img', { class: 'result-image', src: `/api/v1/assets/${asset.id}/preview`, alt: task.request.prompt })); canvas.dataset.asset = asset.id; }
   } else canvas.replaceChildren(node('div', { class: 'canvas-empty' }, terminal.has(task.status) ? null : node('div', { class: 'spinner' }), node('h3', {}, statusNames[task.status]), node('p', {}, task.message || '任务由服务器执行，请稍候。'), node('span', { class: 'hint-pill' }, httpLabel(task.latest_upstream))));
   footer.replaceChildren(node('div', {}, taskBadge(task.status), node('p', { 'data-elapsed-base': task.elapsed_ms, 'data-elapsed-clock': performance.now(), 'data-elapsed-live': String(!terminal.has(task.status)) }, `已耗时 ${duration(task.elapsed_ms)}`), node('p', {}, httpLabel(task.latest_upstream))), node('div', { class: 'row-actions' }, button('任务详情', () => taskDetail(task.id)), ...task.assets.map(asset => downloadButton(asset.id))));
+  const finished = terminal.has(task.status) && !state.activeTaskTerminal;
   state.activeTaskTerminal = terminal.has(task.status);
+  if (finished) await refreshUsage();
 }
 function schedulePolling() {
   clearTimeout(state.poll);
   if (!state.user) return;
   if (state.route === '/tasks' && state.rows['/tasks']?.some(task => !terminal.has(task.status)) || state.route === '/generate' && state.activeTask && !state.activeTaskTerminal) state.poll = setTimeout(async () => { try { if (state.route === '/tasks') await loadList('/tasks', true); else await pollActiveTask(); } catch (failure) { if (!failure.cancelled && state.user) errorText(find('#global-error'), failure.message); } schedulePolling(); }, document.hidden ? 10000 : 2000);
 }
-function loadAccount() {
+function renderAccountQuota(target, usage) {
+  const mode = quotaModes[usage.metering_mode]?.label || usage.metering_mode;
+  if (usage.limit === null) { target.replaceChildren(node('p', {}, `计量方式：${mode}`), node('p', { class: 'field-hint' }, quotaBlocker(usage))); return; }
+  const unit = quotaUnit(usage.field);
+  const warning = usage.used >= usage.limit * quotaWarningRatio;
+  target.replaceChildren(
+    node('p', {}, `计量方式：${mode}`),
+    node('progress', { class: `quota-progress ${warning ? 'quota-warning' : ''}`, value: usage.limit ? usage.used : 1, max: usage.limit || 1, 'aria-label': '本周期用量' }),
+    node('p', { class: warning ? 'quota-warning' : '' }, `已用 ${usage.used} / ${usage.limit} ${unit}，剩余 ${Math.max(0, usage.limit - usage.used)} ${unit}${usage.granted ? `（含增发 ${usage.granted} ${unit}）` : ''}`),
+    node('p', { class: 'field-hint' }, `重置时间：${timestamp(usage.resets_at)}`));
+}
+async function loadAccount() {
   find('#account-username').value = state.user.username; find('#account-display').value = state.user.display_name;
   find('#account-permissions').replaceChildren(node('p', {}, `角色：${state.user.role === 'admin' ? '管理员 · 全部业务与管理权限' : '普通用户'}`), ...Object.entries(permissionNames).map(([key, value]) => badge(value, can(key) ? 'success' : '')), node('p', {}, `模型授权：${state.user.model_access === 'all_enabled' || state.user.role === 'admin' ? '全部有效模型' : `指定 ${state.user.model_ids.length} 个模型`}`));
+  const quota = find('#account-quota-content'); loading(quota);
+  try { renderAccountQuota(quota, await api('/usage')); }
+  catch (failure) { if (!failure.cancelled) empty(quota, '无法加载配额', failure.message); }
 }
 function cellTitle(title, subtitle) { return node('div', {}, node('span', { class: 'cell-title' }, title), node('span', { class: 'cell-sub' }, subtitle)); }
 function renderUsers(target, items) {
@@ -498,6 +589,41 @@ async function userForm(existing) {
       await api(existing ? `/admin/users/${user.id}` : '/admin/users', { method: existing ? 'PATCH' : 'POST', body: JSON.stringify(body) }); find('#modal').close(); toast('用户与授权已原子保存'); await loadList('/admin/users');
     }, existing ? '保存修改' : '创建用户');
   } catch (failure) { if (!failure.cancelled) toast(failure.message); }
+}
+function quotaRow(item) {
+  const usage = node('div'); const reset = node('span'); const error = node('p', { class: 'error-text', role: 'alert', hidden: true });
+  const limit = input('count_period_limit', '', { id: `quota-${item.user_id}`, type: 'number', min: 0, max: 1000000, step: 1, class: 'quota-limit', 'aria-label': `${item.username} 的每周期上限` });
+  let current = item.quota;
+  const draw = quota => {
+    current = quota;
+    const unit = quotaUnit(quota.field);
+    usage.replaceChildren(quota.limit === null ? '尚未开放' : `${quota.used} / ${quota.limit} ${unit}`, quota.granted ? node('span', { class: 'cell-sub' }, `含增发 ${quota.granted} ${unit}`) : '');
+    usage.classList.toggle('quota-warning', quota.limit !== null && quota.used >= quota.limit * quotaWarningRatio);
+    limit.value = quota.base_limit ?? ''; limit.disabled = quota.limit === null;
+    reset.textContent = timestamp(quota.resets_at);
+  };
+  limit.addEventListener('change', () => busy(limit, async () => {
+    errorText(error);
+    const value = Number(limit.value);
+    if (limit.value === '' || !limit.checkValidity()) { limit.value = current.base_limit; errorText(error, '请输入 0–1000000 的整数'); return; }
+    if (value === current.base_limit) return;
+    limit.disabled = true;
+    try { draw(await api(`/admin/users/${item.user_id}/quota`, { method: 'PUT', body: JSON.stringify({ metering_mode: 'count', count_period_limit: value, count_period: current.period }) })); toast(`${item.username} 的上限已生效`); }
+    catch (failure) { if (!failure.cancelled) { draw(current); errorText(error, failure.message); } }
+    finally { limit.disabled = current.limit === null; }
+  }));
+  const grant = button('加次数', () => quotaGrantForm(item, quota => { errorText(error); draw(quota); }));
+  grant.disabled = item.quota.limit === null;
+  draw(item.quota);
+  return [cellTitle(item.username, item.display_name), quotaModes[item.quota.metering_mode]?.label || item.quota.metering_mode, usage, node('div', {}, limit, error), reset, grant];
+}
+function renderQuotas(target, items) { table(target, ['用户', '计量方式', '本周期已用 / 可用', '每周期上限', '重置时间', '操作'], items.map(quotaRow)); }
+function quotaGrantForm(item, updated) {
+  formDialog(`加次数 · ${item.username}`, [node('p', { class: 'notice' }, '只提高本周期的可用次数，下个周期自动失效，不改变原上限。'), field('追加次数', input('amount', '', { type: 'number', min: 1, max: 1000000, step: 1, required: true })), field('原因', input('reason', '', { required: true, maxlength: 500 }), '会写入审计日志。')], async form => {
+    const data = new FormData(form);
+    updated(await api(`/admin/users/${item.user_id}/quota/grant`, { method: 'POST', body: JSON.stringify({ amount: Number(data.get('amount')), reason: data.get('reason') }) }));
+    find('#modal').close(); toast('次数已追加，立即生效');
+  }, '追加');
 }
 function passwordForm(user) { formDialog(`重置密码 · ${user.username}`, [node('p', { class: 'notice' }, '成功后将撤销该用户的全部会话。密码不会在详情中回显。'), field('新密码', input('password', '', { type: 'password', required: true, minlength: 12, maxlength: 128, autocomplete: 'new-password' }))], async form => { await api(`/admin/users/${user.id}/reset-password`, { method: 'POST', body: JSON.stringify({ revision: user.revision, password: new FormData(form).get('password') }) }); find('#modal').close(); toast('密码已重置，全部旧会话已撤销'); await loadList('/admin/users'); }, '重置并撤销会话'); }
 function renderModels(target, items) {
@@ -603,7 +729,8 @@ function bindEvents() {
     if (event.target.closest('#install-plugin')) installPlugin();
     if (event.target.closest('#image-input-settings')) imageInputSettings();
   });
-  all('input[type=search]').forEach(control => { let timer; control.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.page[state.route] = 1; loadList(state.route); }, 300); }); });
+  let searchTimer;
+  document.addEventListener('input', event => { if (!event.target.matches('input[type=search]')) return; clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.page[state.route] = 1; loadList(state.route); }, 300); });
   for (const id of ['tasks-all', 'images-all']) find(`#${id}`).addEventListener('change', () => { state.page[state.route] = 1; loadList(state.route); });
   document.addEventListener('change', event => { if (event.target.id === 'users-deleted') { state.page[state.route] = 1; loadList(state.route); } });
   const changeGenerationSelection = async () => {
@@ -620,6 +747,7 @@ function bindEvents() {
     selectGenerationMode(mode);
     changeGenerationSelection();
   }));
+  find('#size-select').addEventListener('change', updateGenerateButton);
   find('#entry-select').addEventListener('change', changeGenerationSelection);
   find('#model-select').addEventListener('change', () => { state.generateLoad += 1; errorText(find('#generate-error')); renderSizes(); });
   find('#input-image').addEventListener('change', event => {
@@ -666,6 +794,8 @@ function registryWatch() {
         const result = await api('/entry-formats');
         if (result.registry_revision !== state.registryRevision || result.image_input?.enabled !== state.imageInput.enabled || result.image_input?.max_bytes !== state.imageInput.max_bytes) {
           await loadGenerate();
+        } else if (!document.hidden && state.route === '/generate' && !state.modelTest) {
+          await refreshUsage();
         }
       }
     }
