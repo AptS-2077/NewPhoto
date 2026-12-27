@@ -30,6 +30,10 @@ let reads = 0;
 let readUsage = () => available;
 const keys = [];
 let rejectTask = false;
+let loseResponse = false;
+const tasks = new Map();
+context.pollActiveTask = async () => {};
+context.schedulePolling = () => {};
 context.identity = async () => {};
 context.api = async (path, options) => {
   if (path === '/auth/me') return {};
@@ -37,8 +41,12 @@ context.api = async (path, options) => {
   if (path === '/usage') { reads++; return readUsage(); }
   if (path === '/tasks') {
     keys.push(options.headers['Idempotency-Key']);
-    if (rejectTask) throw Object.assign(new Error('quota'), { details: exhausted });
-    return { task_id: 'task' };
+    if (rejectTask) throw Object.assign(new Error('quota'), { status: 429, details: exhausted });
+    const key = keys.at(-1);
+    if (tasks.has(key)) assert.equal(options.body, tasks.get(key).body);
+    else tasks.set(key, { task_id: `task-${tasks.size + 1}`, body: options.body });
+    if (loseResponse) throw new Error('response lost');
+    return tasks.get(key);
   }
   throw new Error(path);
 };
@@ -77,4 +85,42 @@ await generate();
 await generate();
 assert.equal(keys.length, 3);
 assert.notEqual(keys[1], keys[2]);
+// The last credit was spent, but the browser never received the task ID.
+state.activeTask = null;
+readUsage = () => available;
+await tick();
+loseResponse = true;
+await generate();
+const key = keys.at(-1);
+const original = tasks.get(key);
+assert.equal(state.activeTask, null);
+readUsage = () => exhausted;
+await tick();
+assert.equal(submit.disabled, false);
+assert.match(submit.textContent, /重试/);
+state.user.permissions = [];
+context.updateGenerateButton();
+assert.equal(submit.disabled, true);
+state.user.permissions = ['image.generate'];
+
+// A different request must be blocked even if submitted directly.
+loseResponse = false;
+for (const selector of ['#prompt', '#size-select']) {
+  find(selector).value = 'changed';
+  context.updateGenerateButton();
+  assert.equal(submit.disabled, true);
+  await generate();
+  assert.equal(keys.length, 4);
+  find(selector).value = 'draft';
+}
+context.updateGenerateButton();
+assert.equal(submit.disabled, false);
+await generate();
+assert.equal(keys.length, 5);
+assert.equal(keys.at(-1), key);
+assert.equal(state.activeTask, original.task_id);
+assert.equal(state.generationKey, '');
+assert.equal(submit.disabled, true);
+await generate();
+assert.equal(keys.length, 5);
 console.log('Quota UI checks passed');

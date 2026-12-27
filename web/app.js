@@ -331,9 +331,14 @@ function updateGenerateButton() {
   const control = find('#generate-submit');
   if (pending.has(find('#generate-form'))) return;
   renderGenerationQuota();
-  const reason = generationBlocker();
+  const { reason, retry } = generationRequest();
   control.disabled = Boolean(reason);
   find('#generation-hint').textContent = reason || '图片由服务器保存 · 关闭页面不会取消任务';
+  if (retry && !state.modelTest) {
+    control.textContent = '重试上次提交';
+    find('#generation-hint').textContent = '上次提交结果未确认，使用原请求重试不会重复扣减额度';
+    return;
+  }
   control.textContent = state.modelTest ? '执行真实测试（可能计费）' : currentMode() === 'i2i' ? '开始图生图' : '开始生成';
 }
 function renderGenerationQuota() {
@@ -361,11 +366,31 @@ function referenceCompatible(asset, mode = currentMode()) {
   return asset.byte_size <= referenceLimit(mode) && capabilities?.input_mimes?.includes(asset.mime)
     && asset.width * asset.height <= (capabilities.max_pixels || 40000000);
 }
+function generationRequest() {
+  const quotaReason = state.modelTest ? '' : quotaBlocker(state.usage);
+  const reason = generationBlocker();
+  if (reason) return { reason: quotaReason || reason };
+  const model = activeModel();
+  const entry = activeEntry();
+  const mode = currentMode();
+  const body = { entry_format_id: entry.id, model_config_id: model.id, model_revision: model.revision, registry_revision: state.registryRevision, prompt: find('#prompt').value, output: { size: find('#size-select').value, count: 1 } };
+  if (mode === 'i2i') {
+    body.mode = 'i2i';
+    body.references = state.references.map(asset => entry.image_input.accepts_weights ? { id: asset.id, weight: asset.weight ?? 0.75 } : { id: asset.id });
+  } else if (mode === 'legacy') {
+    body.input_asset_ids = [state.legacyInput.id];
+  }
+  if (state.parentTask) body.parent_task_id = state.parentTask;
+  if (state.modelTest) body.confirm_cost = true;
+  const serialized = JSON.stringify(body);
+  // 仅允许未确认的原请求复用幂等键。服务端先查重，再对新任务校验额度。
+  const retry = Boolean(state.generationKey) && state.generationBody === serialized;
+  if (quotaReason && !(retry && state.usage.metering_mode === 'count')) return { reason: quotaReason };
+  return { path: state.modelTest ? `/admin/models/${model.id}/test` : '/tasks', serialized, retry };
+}
 function generationBlocker() {
   if (!can('image.generate')) return '当前账号没有生成权限';
-  const quotaReason = state.modelTest ? '' : quotaBlocker(state.usage);
-  if (quotaReason) return quotaReason;
-  if (!activeModel() || !find('#size-select').value) return '请选择一个可用模型和输出尺寸';
+  if (!activeEntry() || !activeModel() || !find('#size-select').value) return '请选择一个可用模型和输出尺寸';
   if (state.uploadPending) return '正在校验参考图';
   if (!find('#prompt').value.trim()) return '请输入提示词';
   const mode = currentMode();
@@ -405,13 +430,14 @@ function renderReferences() {
     if (target < 0 || target >= items.length) return;
     [items[index], items[target]] = [items[target], items[index]];
     renderReferences();
+    updateGenerateButton();
     find(`#reference-${offset < 0 ? 'up' : 'down'}-${target}`)?.focus();
   };
   find('#reference-list').replaceChildren(...items.map((asset, index) => {
     const value = node('output', {}, (asset.weight ?? 0.75).toFixed(2));
     const slider = config?.accepts_weights ? node('label', { class: 'reference-weight' }, '强度 ', value,
       node('input', { type: 'range', min: '0', max: '1', step: '0.01', value: asset.weight ?? 0.75, 'aria-label': `参考图 ${index + 1} 强度`,
-        onInput: event => { asset.weight = Number(event.target.value); value.value = asset.weight.toFixed(2); } })) : null;
+        onInput: event => { asset.weight = Number(event.target.value); value.value = asset.weight.toFixed(2); updateGenerateButton(); } })) : null;
     const move = (offset, label, direction) => node('button', { id: `reference-${direction}-${index}`, type: 'button', 'aria-label': label,
       disabled: index + offset < 0 || index + offset >= items.length, onClick: () => changeOrder(index, offset) }, label);
     const remove = button('移除', () => {
@@ -479,24 +505,13 @@ async function submitGeneration(event) {
   await busy(find('#generate-form'), async () => {
     errorText(find('#generate-error'));
     try {
-      if (!can('image.generate')) throw new Error('当前账号没有生成权限，请联系管理员');
-      const reason = generationBlocker();
+      const { reason, path, serialized, retry } = generationRequest();
       if (reason) throw new Error(reason);
-      const model = activeModel();
-      const entry = activeEntry();
-      const mode = currentMode();
-      const body = { entry_format_id: entry.id, model_config_id: model.id, model_revision: model.revision, registry_revision: state.registryRevision, prompt: find('#prompt').value, output: { size: find('#size-select').value, count: 1 } };
-      if (mode === 'i2i') {
-        body.mode = 'i2i';
-        body.references = state.references.map(asset => entry.image_input.accepts_weights ? { id: asset.id, weight: asset.weight ?? 0.75 } : { id: asset.id });
-      } else if (mode === 'legacy') {
-        body.input_asset_ids = [state.legacyInput.id];
+      if (!retry) {
+        state.generationKey = crypto.randomUUID();
+        state.generationBody = serialized;
       }
-      if (state.parentTask) body.parent_task_id = state.parentTask;
-      const serialized = JSON.stringify(body);
-      if (state.generationBody !== serialized) { state.generationBody = serialized; state.generationKey = crypto.randomUUID(); }
-      if (state.modelTest) body.confirm_cost = true;
-      const result = await api(state.modelTest ? `/admin/models/${model.id}/test` : '/tasks', { method: 'POST', headers: { 'Idempotency-Key': state.generationKey }, body: JSON.stringify(body) });
+      const result = await api(path, { method: 'POST', headers: { 'Idempotency-Key': state.generationKey }, body: serialized });
       // 收到创建确认后，同样的提示词再次提交也应是新任务。网络失败时保留原键供重试。
       state.generationBody = ''; state.generationKey = '';
       state.activeTask = result.task_id; state.activeTaskTerminal = false;
@@ -507,8 +522,11 @@ async function submitGeneration(event) {
       } finally { schedulePolling(); }
     } catch (failure) {
       if (failure.cancelled) return;
+      if (failure.details?.metering_mode || (failure.status >= 400 && failure.status < 500 && failure.status !== 408)) {
+        state.generationBody = ''; state.generationKey = '';
+      }
       if (failure.details?.metering_mode) {
-        // 失效提交前发出的用量请求。配额提示由 generationBlocker 随最新用量更新。
+        // 失效提交前发出的用量请求。
         usageLoad += 1;
         state.usage = failure.details;
         if (quotaBlocker(state.usage)) return;
@@ -729,6 +747,7 @@ function bindEvents() {
     selectGenerationMode(mode);
     changeGenerationSelection();
   }));
+  find('#size-select').addEventListener('change', updateGenerateButton);
   find('#entry-select').addEventListener('change', changeGenerationSelection);
   find('#model-select').addEventListener('change', () => { state.generateLoad += 1; errorText(find('#generate-error')); renderSizes(); });
   find('#input-image').addEventListener('change', event => {
