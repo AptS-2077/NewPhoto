@@ -130,10 +130,12 @@ submission_unknown 或 result_unavailable。可能已经提交时禁止自动重
 `metering_mode` 为 `tokens` 时，`used`、`limit`、`base_limit` 和 `granted` 为 null。
 
 - 一次任务计 1 次，扣减与任务创建在同一事务。幂等回放不重复扣减，被拒绝的请求不产生任务。
+- 扣减、修改上限与增发先锁定同一用户，再按数据库时间确定 UTC 月份。任务创建时间和扣减周期取自同一时刻，跨月等待锁的请求按获锁后的时间计入。
 - 只有 `failed` 退还，每个任务最多一次，退回创建时所属的周期。`submission_unknown` 和
   `result_unavailable` 时上游可能已执行，不退还。
 - 任务的 `quota_period_start` 是扣减所属周期，为空表示未计配额；`quota_refunded_at` 是退还时间。
 - 管理员的修改和增发对下一次请求立即生效。增发随周期结束失效，不改变 `base_limit`。
+- 生成页在前台时随现有的 15 秒轮询刷新用量，额度恢复后自动重新检查提交条件，无需重载页面。
 - 新上限加本周期增发后不得低于已用量。`amount` 须为正整数，`reason` 必填且不超过 500 字符。
 - 审计类别为 `quota.update` 和 `quota.grant`，与额度变更在同一事务写入 `audit_logs`。
 

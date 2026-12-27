@@ -18,16 +18,22 @@ pub const MAX_UNITS: i64 = 1_000_000;
 const MAX_REASON_CHARS: usize = 500;
 const COUNT: &str = "count";
 const MONTH: &str = "month";
-/// 周期一律按数据库时钟的 UTC 自然月计算。
-const PERIOD_START: &str = "(date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')";
-const RESETS_AT: &str =
-    "((date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC')";
+// 同一语句的时间戳固定。写入时必须在拿到用户锁之后另起语句取时间。
+const PERIOD_START: &str =
+    "(date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')";
+const RESETS_AT: &str = "((date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC')";
+
+pub struct Charge {
+    pub period_start: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
 
 struct Quota {
     metering_mode: String,
     base_limit: i64,
     granted: i64,
     used: i64,
+    as_of: DateTime<Utc>,
     period_start: DateTime<Utc>,
     resets_at: DateTime<Utc>,
 }
@@ -89,21 +95,33 @@ fn usage_view(
     })
 }
 
-/// 锁住用户当前周期的用量行后再读取额度，使扣减、改额度和增发彼此串行。
+/// 长期上限跨月共享，且未配置上限时没有 user_quotas 行。先锁用户，再锁用量。
 async fn lock_current(
     connection: &mut PgConnection,
     user_id: Uuid,
     default_limit: i64,
 ) -> ApiResult<Quota> {
-    sqlx::query(&format!("INSERT INTO quota_usage(user_id,metering_mode,period_kind,period_start) VALUES($1,'count','month',{PERIOD_START}) ON CONFLICT DO NOTHING"))
+    sqlx::query("SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE")
         .bind(user_id)
-        .execute(&mut *connection)
-        .await?;
-    let usage = sqlx::query(&format!("SELECT units_used,period_start,{RESETS_AT} AS resets_at FROM quota_usage WHERE user_id=$1 AND metering_mode='count' AND period_kind='month' AND period_start={PERIOD_START} FOR UPDATE"))
-        .bind(user_id)
+        .fetch_optional(&mut *connection)
+        .await?
+        .ok_or_else(ApiError::missing)?;
+    let (as_of, period_start, resets_at): (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) =
+        sqlx::query_as(&format!(
+            "SELECT statement_timestamp(), {PERIOD_START}, {RESETS_AT}"
+        ))
         .fetch_one(&mut *connection)
         .await?;
-    let period_start: DateTime<Utc> = usage.get("period_start");
+    sqlx::query("INSERT INTO quota_usage(user_id,metering_mode,period_kind,period_start) VALUES($1,'count','month',$2) ON CONFLICT DO NOTHING")
+        .bind(user_id)
+        .bind(period_start)
+        .execute(&mut *connection)
+        .await?;
+    let used = sqlx::query_scalar("SELECT units_used FROM quota_usage WHERE user_id=$1 AND metering_mode='count' AND period_kind='month' AND period_start=$2 FOR UPDATE")
+        .bind(user_id)
+        .bind(period_start)
+        .fetch_one(&mut *connection)
+        .await?;
     // 必须是取得行锁之后的独立语句，才能看到前一个事务刚提交的额度。
     let limits = sqlx::query("SELECT COALESCE((SELECT metering_mode FROM user_quotas WHERE user_id=$1),'count') AS metering_mode,COALESCE((SELECT count_period_limit::bigint FROM user_quotas WHERE user_id=$1),$2) AS base_limit,(SELECT COALESCE(sum(amount),0)::bigint FROM quota_grants WHERE user_id=$1 AND period_start=$3) AS granted")
         .bind(user_id)
@@ -115,9 +133,10 @@ async fn lock_current(
         metering_mode: limits.get("metering_mode"),
         base_limit: limits.get("base_limit"),
         granted: limits.get("granted"),
-        used: usage.get("units_used"),
+        used,
+        as_of,
         period_start,
-        resets_at: usage.get("resets_at"),
+        resets_at,
     })
 }
 
@@ -126,7 +145,7 @@ pub async fn consume(
     connection: &mut PgConnection,
     user_id: Uuid,
     default_limit: i64,
-) -> ApiResult<DateTime<Utc>> {
+) -> ApiResult<Charge> {
     let quota = lock_current(connection, user_id, default_limit).await?;
     quota.ensure_available()?;
     sqlx::query("UPDATE quota_usage SET units_used=units_used+1 WHERE user_id=$1 AND metering_mode='count' AND period_kind='month' AND period_start=$2")
@@ -134,7 +153,10 @@ pub async fn consume(
         .bind(quota.period_start)
         .execute(connection)
         .await?;
-    Ok(quota.period_start)
+    Ok(Charge {
+        period_start: quota.period_start,
+        created_at: quota.as_of,
+    })
 }
 
 /// 失败任务退回原扣减周期；quota_refunded_at 保证同一任务只退一次。
@@ -212,15 +234,6 @@ fn metering_unsupported() -> ApiError {
     )
 }
 
-async fn require_user(connection: &mut PgConnection, id: Uuid) -> ApiResult<()> {
-    sqlx::query("SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR KEY SHARE")
-        .bind(id)
-        .fetch_optional(connection)
-        .await?
-        .map(|_| ())
-        .ok_or_else(ApiError::missing)
-}
-
 pub async fn set_limit(
     State(app): State<App>,
     auth: Auth,
@@ -245,7 +258,6 @@ pub async fn set_limit(
     }
     let new_limit = units(&body, "count_period_limit", 0)?;
     let mut transaction = app.pool.begin().await?;
-    require_user(&mut transaction, id).await?;
     let previous = lock_current(&mut transaction, id, app.config.default_count_limit).await?;
     let updated = Quota {
         metering_mode: COUNT.into(),
@@ -259,10 +271,11 @@ pub async fn set_limit(
         )
         .with_details(json!({"used":updated.used,"granted":updated.granted})));
     }
-    sqlx::query("INSERT INTO user_quotas(user_id,metering_mode,count_period_limit,count_period,updated_by) VALUES($1,'count',$2::bigint::integer,'month',$3) ON CONFLICT(user_id) DO UPDATE SET metering_mode=EXCLUDED.metering_mode,count_period_limit=EXCLUDED.count_period_limit,count_period=EXCLUDED.count_period,updated_at=now(),updated_by=EXCLUDED.updated_by")
+    sqlx::query("INSERT INTO user_quotas(user_id,metering_mode,count_period_limit,count_period,updated_by,updated_at) VALUES($1,'count',$2::bigint::integer,'month',$3,$4) ON CONFLICT(user_id) DO UPDATE SET metering_mode=EXCLUDED.metering_mode,count_period_limit=EXCLUDED.count_period_limit,count_period=EXCLUDED.count_period,updated_at=EXCLUDED.updated_at,updated_by=EXCLUDED.updated_by")
         .bind(id)
         .bind(new_limit)
         .bind(auth.user.id)
+        .bind(previous.as_of)
         .execute(&mut *transaction)
         .await?;
     audit_with(
@@ -293,18 +306,18 @@ pub async fn grant(
         )));
     }
     let mut transaction = app.pool.begin().await?;
-    require_user(&mut transaction, id).await?;
     let previous = lock_current(&mut transaction, id, app.config.default_count_limit).await?;
     if previous.metering_mode != COUNT {
         return Err(metering_unsupported());
     }
-    sqlx::query("INSERT INTO quota_grants(id,user_id,period_start,amount,reason,granted_by) VALUES($1,$2,$3,$4::bigint::integer,$5,$6)")
+    sqlx::query("INSERT INTO quota_grants(id,user_id,period_start,amount,reason,granted_by,created_at) VALUES($1,$2,$3,$4::bigint::integer,$5,$6,$7)")
         .bind(Uuid::new_v4())
         .bind(id)
         .bind(previous.period_start)
         .bind(amount)
         .bind(reason)
         .bind(auth.user.id)
+        .bind(previous.as_of)
         .execute(&mut *transaction)
         .await?;
     let old_limit = previous.limit();
@@ -334,6 +347,7 @@ mod tests {
             base_limit: 10,
             granted: 5,
             used,
+            as_of: DateTime::UNIX_EPOCH,
             period_start: DateTime::UNIX_EPOCH,
             resets_at: DateTime::UNIX_EPOCH,
         }

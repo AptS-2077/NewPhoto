@@ -1,5 +1,6 @@
 const state = { user: null, csrf: '', epoch: 0, route: '', formats: [], models: [], registryRevision: 0, activeTask: null, references: [], legacyInput: null, imageInput: {}, uploadPending: false, page: {}, rows: {}, poll: null, registryPoll: null, generationKey: '', generationBody: '', modelTest: false, generateLoad: 0, usage: null };
 const pending = new WeakSet();
+let usageLoad = 0;
 const terminal = new Set(['succeeded', 'failed', 'submission_unknown', 'result_unavailable']);
 const statusNames = { queued: '排队中', preparing: '准备中', submitting: '等待上游', saving: '保存成果', succeeded: '已完成', failed: '失败', submission_unknown: '结果待确认', result_unavailable: '成果不可获取' };
 const pageNames = { '/generate': '图片生成', '/tasks': '生成任务', '/images': '图片记录', '/account': '个人信息', '/admin/models': '模型管理', '/admin/users': '用户管理', '/admin/quotas': '配额管理', '/admin/plugins': '插件管理' };
@@ -110,6 +111,7 @@ function confirmAction(title, message, label, operation) {
 }
 function resetPrivateState() {
   state.generateLoad += 1;
+  usageLoad += 1;
   state.epoch += 1; clearTimeout(state.poll); clearTimeout(state.registryPoll);
   Object.assign(state, { user: null, csrf: '', models: [], formats: [], activeTask: null, references: [], legacyInput: null, imageInput: {}, rows: {}, page: {}, generationKey: '', generationBody: '', route: '', parentTask: null, uploadPending: false, modelTest: false, usage: null });
   all('[id$="-content"]').filter(target => target.id !== 'modal-content').forEach(target => target.replaceChildren());
@@ -272,13 +274,12 @@ async function loadGenerate(preserve = true, requestedMode = currentMode(), pref
   const previousEntry = find('#entry-select').value;
   const previousModel = find('#model-select').value;
   const previousSize = find('#size-select').value;
-  const [formats, usage] = await Promise.all([api('/entry-formats'), api('/usage')]);
+  const [formats] = await Promise.all([api('/entry-formats'), refreshUsage(false)]);
   if (load !== state.generateLoad || state.route !== '/generate') return;
   const query = new URLSearchParams(location.search);
   const requestedModel = state.user.role === 'admin' ? query.get('model') : null;
   const targetModel = requestedModel ? await api(`/admin/models/${requestedModel}`) : null;
   if (load !== state.generateLoad || state.route !== '/generate') return;
-  state.usage = usage;
   state.formats = formats.items;
   state.registryRevision = formats.registry_revision;
   state.imageInput = formats.image_input || {};
@@ -343,7 +344,13 @@ function renderGenerationQuota() {
   target.textContent = `本周期已用 ${usage.used} / ${usage.limit} ${quotaUnit(usage.field)} · ${timestamp(usage.resets_at)} 重置`;
   target.classList.toggle('quota-warning', usage.used >= usage.limit * quotaWarningRatio);
 }
-async function refreshUsage() { state.usage = await api('/usage'); updateGenerateButton(); }
+async function refreshUsage(render = true) {
+  const load = ++usageLoad;
+  const usage = await api('/usage');
+  if (load !== usageLoad || state.route !== '/generate') return;
+  state.usage = usage;
+  if (render) updateGenerateButton();
+}
 function referenceLimit(mode = currentMode()) {
   const modelLimit = activeModel()?.capabilities.max_input_bytes || 25 * mebibyte;
   if (mode === 'legacy') return Math.min(modelLimit, 25 * mebibyte);
@@ -490,11 +497,22 @@ async function submitGeneration(event) {
       if (state.generationBody !== serialized) { state.generationBody = serialized; state.generationKey = crypto.randomUUID(); }
       if (state.modelTest) body.confirm_cost = true;
       const result = await api(state.modelTest ? `/admin/models/${model.id}/test` : '/tasks', { method: 'POST', headers: { 'Idempotency-Key': state.generationKey }, body: JSON.stringify(body) });
+      // 收到创建确认后，同样的提示词再次提交也应是新任务。网络失败时保留原键供重试。
+      state.generationBody = ''; state.generationKey = '';
       state.activeTask = result.task_id; state.activeTaskTerminal = false;
-      toast('任务已持久创建；关闭网页不会取消执行'); await pollActiveTask(); await refreshUsage(); schedulePolling();
+      toast('任务已持久创建；关闭网页不会取消执行');
+      try {
+        await pollActiveTask();
+        if (!state.activeTaskTerminal) await refreshUsage();
+      } finally { schedulePolling(); }
     } catch (failure) {
       if (failure.cancelled) return;
-      if (failure.details?.metering_mode) state.usage = failure.details;
+      if (failure.details?.metering_mode) {
+        // 失效提交前发出的用量请求。配额提示由 generationBlocker 随最新用量更新。
+        usageLoad += 1;
+        state.usage = failure.details;
+        if (quotaBlocker(state.usage)) return;
+      }
       errorText(find('#generate-error'), failure.message);
     }
   });
@@ -757,6 +775,8 @@ function registryWatch() {
         const result = await api('/entry-formats');
         if (result.registry_revision !== state.registryRevision || result.image_input?.enabled !== state.imageInput.enabled || result.image_input?.max_bytes !== state.imageInput.max_bytes) {
           await loadGenerate();
+        } else if (!document.hidden && state.route === '/generate' && !state.modelTest) {
+          await refreshUsage();
         }
       }
     }

@@ -189,6 +189,54 @@ def check_concurrent_change(admin, model):
     expect(latest['old_limit'] == 5 and latest['new_limit'] == 8 and latest['used'] <= accepted, latest)
 
 
+def check_period_lock(admin, model):
+    """用独立事务拦住首笔扣减，验证时间取自等待之后，且改上限不能绕过用户锁。"""
+    client, info = suite.user(admin, 'q-clock', model_ids=[model['id']])
+    body = suite.task_body(client, model)
+    # 用户尚无自定义上限或月用量。行锁不阻塞外键检查，只有真正的用户级互斥才会等待。
+    locker = """
+        import pg from 'pg';
+        const db = new pg.Client({connectionString: process.env.TEST_DB_URL});
+        await db.connect();
+        try {
+            await db.query('BEGIN');
+            const result = await db.query('SELECT pg_backend_pid() AS pid FROM users WHERE id=$1 FOR NO KEY UPDATE', [process.env.TEST_USER]);
+            console.log(result.rows[0].pid);
+            for await (const chunk of process.stdin) break;
+            await db.query('COMMIT');
+        } finally { await db.end(); }
+    """
+    env = ENV | {'TEST_DB_URL': extended.DATABASE_URL, 'TEST_USER': info['id']}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool, subprocess.Popen(
+        ['node', '--input-type=module', '-e', locker], cwd=ROOT, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as lock:
+        try:
+            pid = int(lock.stdout.readline())
+            submit = pool.submit(attempt, client, body)
+            deadline = time.monotonic() + 10
+            while not sql('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]):
+                expect(not submit.done() and time.monotonic() < deadline, 'charge bypassed user lock')
+                time.sleep(.05)
+            lower_bound = sql('SELECT clock_timestamp()::text AS t')[0]['t']
+            change = pool.submit(set_limit, admin, info, 0, expected=409)
+            while not sql("""SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                             AND wait_event_type='Lock' HAVING count(*) >= 2"""):
+                expect(not change.done() and time.monotonic() < deadline, 'limit change bypassed user lock')
+                time.sleep(.05)
+        finally:
+            lock.communicate(timeout=5)
+        expect(lock.returncode == 0)
+        status, result = submit.result()
+        expect(status == 202, result)
+        expect(change.result()['error']['details']['used'] == 1)
+    rows = sql("""SELECT created_at >= $2::timestamptz AS after_wait,
+                         quota_period_start = date_trunc('month',created_at,'UTC') AS same_month
+                  FROM tasks WHERE id=$1""", [result['task_id'], lower_bound])
+    expect(rows == [{'after_wait': True, 'same_month': True}], rows)
+    expect(client.ok('GET', '/usage')['limit'] == DEFAULT_LIMIT)
+
+
 def check_admin_access(admin, model):
     client, info = suite.user(admin, 'q-access', model_ids=[model['id']])
     target = f"/admin/users/{info['id']}/quota"
@@ -236,6 +284,7 @@ def run():
             suite.check('QUOTA limit changes apply immediately and are audited', lambda: check_set_limit(admin, model))
             suite.check('QUOTA grants keep the base limit', lambda: check_grant(admin, model))
             suite.check('QUOTA concurrent submissions and limit change stay consistent', lambda: check_concurrent_change(admin, model))
+            suite.check('QUOTA user lock precedes period selection and serializes limit changes', lambda: check_period_lock(admin, model))
             suite.check('QUOTA admin endpoints require the admin role', lambda: check_admin_access(admin, model))
             suite.check('QUOTA admin model tests are exempt', lambda: check_model_test_exempt(admin, model))
         finally:
