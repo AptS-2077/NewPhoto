@@ -1,0 +1,11 @@
+.venv/
+models/
+__pycache__/
+*.exe
+*.pdb
+*.onnx
+*.png
+*.jpg
+*.jpeg
+*.bmp
+.env
