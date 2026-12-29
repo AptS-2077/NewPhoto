@@ -47,7 +47,8 @@ def main():
     if repository != 'AptS-2077/NewPhoto':
         raise ValueError('Unexpected publication repository')
     archives = []
-    for target, (platform, extension) in package.TARGETS.items():
+    targets = package.release_targets()
+    for target, (platform, extension) in targets.items():
         archive = arguments.directory / ('newphoto-' + tag.removeprefix('v') + '-' + platform + extension)
         package.verify_archive(archive, target, tag, source_sha)
         archives.append(archive)
@@ -62,11 +63,17 @@ def main():
     if reference['object']['sha'] != source_sha:
         raise ValueError('Source tag moved during build')
     release = request('GET', base + '/releases/tags/' + urllib.parse.quote(tag, safe=''), token, allow_missing=True)
-    notes = ('NewPhoto ' + tag + ' 多平台预编译测试版。\n\n'
-             '包含 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 五种包；每包包含服务程序、编译后的网页、空配置模板及启动说明。需自行准备 PostgreSQL、主密钥和上游模型配置。\n\n'
-             '每个平台已执行原生 Rust 单元测试和 CLI 版本、帮助、密钥生成检查。包已按白名单扫描，不包含用户数据、真实凭据、数据库、日志或本地验收资料。\n\n'
-             'Linux x64 要求 glibc 2.35+，Linux ARM64 要求 glibc 2.39+；macOS 建议 14+。Windows/macOS 尚未代码签名或公证。真实供应商出图及生产 HTTPS 部署仍需在目标环境验证。\n\n'
-             '下载后先核对 SHA256SUMS，再阅读包内 README.md。原始源码提交：`' + source_sha + '`。')
+    platforms = 'Windows x64、Linux x64 和 Linux ARM64'
+    if 'aarch64-apple-darwin' in targets:
+        platforms += '，以及 macOS Intel 和 Apple Silicon'
+    notes = (f'NewPhoto {tag} 提供 {platforms} 预编译包。\n\n'
+             '每个包均含服务程序、已编译网页、配置模板和启动说明。请自行准备 PostgreSQL、主密钥和上游模型配置。\n\n'
+             'Linux x64 需要 glibc 2.35+，Linux ARM64 需要 glibc 2.39+。Windows 程序尚未签名。\n\n'
+             '下载后请先核对 `SHA256SUMS`，再阅读包内 `README.md`。\n\n'
+             f'源码提交 `{source_sha}`。')
+    changelog = pathlib.Path('docs/releases') / (tag + '.md')
+    if changelog.is_file():
+        notes = changelog.read_text(encoding='utf8').strip() + '\n\n## 下载与安装\n\n' + notes
     if release is None:
         release = request('POST', base + '/releases', token, {'tag_name': tag, 'target_commitish': source_sha, 'name': 'NewPhoto ' + tag, 'body': notes, 'draft': True, 'prerelease': True})
     if not release['draft']:

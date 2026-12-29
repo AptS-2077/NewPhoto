@@ -1,6 +1,6 @@
 # NewPhoto
 
-当前版本：`0.1.0-beta.1`（测试版）。
+当前版本：`0.1.0-beta.2`（测试版）。
 
 自托管 AI 图片工作台。Rust/Axum 服务、Leptos CSR/WASM 页面、PostgreSQL
 持久队列和私有图片目录。支持本地登录、管理员/用户权限、真实生成/原图编辑、
@@ -32,7 +32,7 @@
 ## 预编译平台包
 
 [GitHub Releases](https://github.com/AptS-2077/NewPhoto/releases) 提供 Windows x64、
-Linux x64/ARM64、macOS Intel/Apple Silicon 平台包，版本以发布页实际附件为准。
+Linux x64/ARM64 平台包。Beta 2 不提供 macOS 预编译包。
 每包含服务程序、已编译网页、空配置模板和运行说明，需要自行准备 PostgreSQL。
 下载后核对 SHA256SUMS，再按包内 README 初始化自己的主密钥和首个管理员。
 发布流水线固定读取原有版本标签，不把本地数据、密钥或验收资料装入包中。

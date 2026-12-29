@@ -20,8 +20,20 @@ TARGETS = {
     'x86_64-apple-darwin': ('macos-x86_64', '.tar.gz'),
     'aarch64-apple-darwin': ('macos-aarch64', '.tar.gz'),
 }
+RUNNERS = {
+    'x86_64-pc-windows-msvc': 'windows-2022',
+    'x86_64-unknown-linux-gnu': 'ubuntu-22.04',
+    'aarch64-unknown-linux-gnu': 'ubuntu-24.04-arm',
+    'x86_64-apple-darwin': 'macos-15-intel',
+    'aarch64-apple-darwin': 'macos-15',
+}
 WEB_FILES = ['index.html', 'app.js', 'style.css', 'theme.js', 'bootstrap.js', 'pkg/newphoto.js', 'pkg/newphoto_bg.wasm']
 SECRET_PATTERN = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b')
+
+
+def release_targets():
+    include_macos = os.environ.get('INCLUDE_MACOS') == 'true'
+    return {target: spec for target, spec in TARGETS.items() if include_macos or not target.endswith('-darwin')}
 
 
 def version_from_tag(source, tag):
@@ -87,7 +99,7 @@ def build(source, web, target, tag, output):
     for name in ['LICENSE', 'docs/api.md']:
         files[name] = read_file(source / name)
     files['README.md'] = read_file(pathlib.Path(__file__).with_name('release-readme.md'))
-    files['.env.example'] = ('DATABASE_URL=\nNEWPHOTO_MASTER_KEY_FILE=secrets/master.key\nNEWPHOTO_BIND=127.0.0.1:8080\nNEWPHOTO_PUBLIC_ORIGIN=http://127.0.0.1:8080\nNEWPHOTO_COOKIE_SECURE=false\nNEWPHOTO_DATA_DIR=data\nNEWPHOTO_WEB_DIR=web/dist\nNEWPHOTO_ALLOWED_UPSTREAMS=\nNEWPHOTO_RESULT_HOSTS=\nNEWPHOTO_TASK_CONCURRENCY=2\nRUST_LOG=newphoto=info\n').encode()
+    files['.env.example'] = ('DATABASE_URL=\nNEWPHOTO_MASTER_KEY_FILE=secrets/master.key\nNEWPHOTO_BIND=127.0.0.1:8080\nNEWPHOTO_PUBLIC_ORIGIN=http://127.0.0.1:8080\nNEWPHOTO_COOKIE_SECURE=false\nNEWPHOTO_DATA_DIR=data\nNEWPHOTO_WEB_DIR=web/dist\nNEWPHOTO_ALLOWED_UPSTREAMS=\nNEWPHOTO_RESULT_HOSTS=\nNEWPHOTO_TASK_CONCURRENCY=2\nNEWPHOTO_QUOTA_DEFAULT_COUNT=100\nRUST_LOG=newphoto=info\n').encode()
     manifest = {'version': version, 'tag': tag, 'source_commit': source_sha, 'target': target, 'checks': ['native CLI version', 'native CLI help', 'native CLI key generation', 'executable architecture', 'WASM magic', 'package allowlist and credential signature scan'], 'sha256': {name: hashlib.sha256(content).hexdigest() for name, content in sorted(files.items())}}
     files['BUILD-INFO.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
     scan(files)
@@ -154,6 +166,7 @@ def verify_archive(archive, target, tag, source_sha):
 def main():
     parser = argparse.ArgumentParser()
     subcommands = parser.add_subparsers(dest='command', required=True)
+    subcommands.add_parser('matrix')
     validate = subcommands.add_parser('validate')
     validate.add_argument('--source', type=pathlib.Path, required=True)
     validate.add_argument('--tag', required=True)
@@ -164,6 +177,9 @@ def main():
     package.add_argument('--target', choices=TARGETS, required=True)
     package.add_argument('--output', type=pathlib.Path, required=True)
     arguments = parser.parse_args()
+    if arguments.command == 'matrix':
+        print(json.dumps({'include': [{'runner': RUNNERS[target], 'target': target} for target in release_targets()]}))
+        return
     source = arguments.source.resolve()
     if arguments.command == 'validate':
         print('Validated source version: ' + version_from_tag(source, arguments.tag))

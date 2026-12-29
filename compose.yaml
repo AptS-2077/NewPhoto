@@ -17,7 +17,7 @@ services:
     networks: [database]
   app:
     build: .
-    image: newphoto:0.1.0-beta.1
+    image: newphoto:0.1.0-beta.2
     restart: unless-stopped
     init: true
     environment:

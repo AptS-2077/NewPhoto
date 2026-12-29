@@ -6,8 +6,15 @@ on:
       tag:
         description: Existing application tag to build
         required: true
-        default: v0.1.0-beta.1
+        default: v0.1.0-beta.2
         type: string
+      include_macos:
+        description: Build macOS Intel and Apple Silicon packages
+        type: boolean
+        default: false
+
+env:
+  INCLUDE_MACOS: ${{ inputs.include_macos }}
 
 permissions:
   contents: read
@@ -22,6 +29,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
+      matrix: ${{ steps.source.outputs.matrix }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -44,6 +52,7 @@ jobs:
         run: |
           python tests/release.py
           python scripts/package-release.py validate --source source --tag "$RELEASE_TAG"
+          echo "matrix=$(python scripts/package-release.py matrix)" >> "$GITHUB_OUTPUT"
           echo "sha=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install locked Rust toolchain and bindings
         working-directory: source
@@ -55,6 +64,7 @@ jobs:
         run: |
           node --check web/app.js
           node tests/theme.mjs
+          if [ -f tests/quota-ui.mjs ]; then node tests/quota-ui.mjs; fi
           node scripts/build-web.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -67,18 +77,7 @@ jobs:
     needs: web
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
+      matrix: ${{ fromJSON(needs.web.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
