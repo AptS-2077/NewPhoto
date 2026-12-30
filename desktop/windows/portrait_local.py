@@ -51,11 +51,24 @@ def edit(im,p,vals,spots,tint):
  fade=np.clip(np.minimum(np.minimum(X,w-1-X),np.minimum(Y,h-1-Y))/(.17*d),0,1)
  result=cv.remap(np.clip(f,0,255).astype('uint8'),np.float32(X+(mx-X)*fade),np.float32(Y+(my-Y)*fade),cv.INTER_LINEAR,borderMode=cv.BORDER_REFLECT)
  return np.rint(base+(result.astype('f')-base)*fade[:,:,None]).astype('uint8')
+def prepare_bounds(im,box):
+ x,y,w,h=box;m=int(max(w,h)*.42);x0=max(0,x-m);y0=max(0,y-m);roi=im[y0:y+h+m,x0:x+w+m];return x0,y0,roi
 def prepare(im,box):
- x,y,w,h=box;m=int(max(w,h)*.42);x0=max(0,x-m);y0=max(0,y-m);roi=im[y0:y+h+m,x0:x+w+m];return x0,y0,roi,points(im,box)-np.float32([x0,y0])
+ x0,y0,roi=prepare_bounds(im,box)
+ return x0,y0,roi,points(im,box)-np.float32([x0,y0])
+def image_point(pos, offset, displayed):
+ # Normalized coordinates are independent of the quick preview resolution.
+ return tuple((v-o)/size for v,o,size in zip(pos,offset,displayed))
+
 def run():
  root=tk.Tk();
- if sys.argv[-1]=='test':root.withdraw()
+ if sys.argv[-1]=='test':
+  root.withdraw()
+  def fail(kind,exc,tb):
+   import traceback
+   traceback.print_exception(kind,exc,tb);root.destroy()
+  root.report_callback_exception=fail
+  root.after(20000,root.destroy)
  root.title('NewPhoto   /   离线智能美颜');root.configure(bg='#17202e');root.geometry('1000x700');root.minsize(740,570)
  frame=tk.Frame(root,bg='#222c3d',padx=12,pady=8);frame.pack(side='right',fill='y');canvas=tk.Canvas(root,bg='#17202e',highlightthickness=0);canvas.pack(fill='both',expand=True)
  def button(parent,text,cmd):return tk.Button(parent,text=text,command=cmd,bg='#375065',fg='white',relief='flat',padx=8,pady=4)
@@ -65,10 +78,16 @@ def run():
   b=button(r,text,cmd);b.pack(side='left',expand=True,fill='x',padx=2);return b
  def note(s):return tk.Label(frame,text=s,fg='#76e8ce',bg='#222c3d',justify='left')
  tip=note('');tip.pack(pady=3);top=row();pool=ThreadPoolExecutor(max_workers=1);det=pool.submit(detect,im);boxes=[];idx=0;spots=[];src=pts=x0=y0=roi=land=None;token=None;manual=False;start=None
+ drafts={};included=set();checked=tk.BooleanVar()
+ def toggle():
+  if src is None or manual:checked.set(False);return
+  if checked.get():included.add(idx)
+  else:included.discard(idx)
+  merge.config(text='合并已选 (%d)'%len(included))
  def show(img):
-  nonlocal scale,off
-  a,b=max(1,canvas.winfo_width()),max(1,canvas.winfo_height());scale=min(a/img.shape[1],b/img.shape[0]);w=max(1,int(img.shape[1]*scale));h=max(1,int(img.shape[0]*scale));off=((a-w)//2,(b-h)//2);canvas.pic=ImageTk.PhotoImage(Image.fromarray(cv.cvtColor(cv.resize(img,(w,h)),cv.COLOR_BGR2RGB)));canvas.delete('all');canvas.create_image(*off,anchor='nw',image=canvas.pic)
- scale=1;off=(0,0)
+  nonlocal displayed,off
+  a,b=max(1,canvas.winfo_width()),max(1,canvas.winfo_height());scale=min(a/img.shape[1],b/img.shape[0]);w=max(1,int(img.shape[1]*scale));h=max(1,int(img.shape[0]*scale));displayed=(w,h);off=((a-w)//2,(b-h)//2);canvas.pic=ImageTk.PhotoImage(Image.fromarray(cv.cvtColor(cv.resize(img,(w,h)),cv.COLOR_BGR2RGB)));canvas.delete('all');canvas.create_image(*off,anchor='nw',image=canvas.pic)
+ displayed=(1,1);off=(0,0)
  job=pending=cached=quick=qpts=None
  generation=0;holding=False;applying=False
  def repaint(*_):
@@ -100,43 +119,69 @@ def run():
   if token:root.after_cancel(token)
   schedule(True)
   if quick is not src:token=root.after(185,lambda:schedule(False))
- def draw(*_):delay()
+ def draw(*_):
+  if not manual and src is not None:tip.config(text='当前人脸 %d / %d  ·  点修 %d 处'%(idx+1,len(boxes),len(spots)))
+  delay()
  def compare_start(e):
   nonlocal holding
   holding=True;repaint()
  def compare_end(e):
   nonlocal holding
   holding=False;repaint()
-
-
-
-
-
-
+ def remember():
+  if src is not None:
+   drafts[idx]=([v.get() for v in values],spots.copy(),tints.current())
  def choose(i):
-  nonlocal idx,manual,src,pts,x0,y0,roi,land,quick,qpts,cached
-  spots.clear();idx=i%len(boxes);manual=False;x0,y0,roi,land=prepare(im,boxes[idx]);s=min(1,690/max(roi.shape[:2]));src=cv.resize(roi,None,fx=s,fy=s);pts=land*s;cached=None;ratio=min(1,272/max(src.shape[:2]));quick=src if ratio==1 else cv.resize(src,None,fx=ratio,fy=ratio);qpts=pts*ratio;repaint();tip.config(text='当前人脸 %d / %d  ·  仅应用这一张脸'%(idx+1,len(boxes)));draw()
+  nonlocal idx,manual,src,pts,x0,y0,roi,land,quick,qpts,cached,spots
+  remember()
+  idx=i%len(boxes);manual=False;checked.set(idx in included)
+  settings,marks,color=drafts.get(idx,(presets[0],[],0))
+  spots=marks.copy();tints.current(color)
+  for v,value in zip(values,settings):v.set(value)
+  x0,y0,roi,land=prepare(im,boxes[idx])
+  s=min(1,690/max(roi.shape[:2]));src=cv.resize(roi,None,fx=s,fy=s);pts=land*s;cached=None
+  ratio=min(1,272/max(src.shape[:2]));quick=src if ratio==1 else cv.resize(src,None,fx=ratio,fy=ratio);qpts=pts*ratio
+  repaint();tip.config(text='当前人脸 %d / %d  ·  点修 %d 处'%(idx+1,len(boxes),len(spots)));draw()
  def mark():
   nonlocal manual
-  manual=True;tip.config(text='在图片上拖框选中整张正脸');show(im)
+  manual=True;tip.config(text='拖框选中整张正脸 · Esc 返回');show(im)
  def down(e):
   nonlocal start
+  if not manual and src is None:return
   start=(e.x,e.y)
  def up(e):
+  nonlocal start
   if start is None:return
-  x,y=(np.array(start)-off)/scale;u,v=(np.array([e.x,e.y])-off)/scale
+  x,y=image_point(start,off,displayed);u,v=image_point((e.x,e.y),off,displayed);start=None
   if manual:
-   x,u=sorted(np.clip([x,u],0,im.shape[1]));y,v=sorted(np.clip([y,v],0,im.shape[0]));
+   x,u=sorted(np.clip([x,u],0,1)*im.shape[1]);y,v=sorted(np.clip([y,v],0,1)*im.shape[0])
+   canvas.delete('box')
    if min(u-x,v-y)>=32:boxes.append((int(x),int(y),int(u-x),int(v-y)));choose(-1)
-  elif 0<=u<src.shape[1] and 0<=v<src.shape[0]:spots.append((u/src.shape[1],v/src.shape[0]));draw()
- def apply():
+   else:tip.config(text='选区太小，请重新框选整张脸')
+  elif src is not None and 0<=u<1 and 0<=v<1:
+   spots.append((u,v));draw()
+ def apply(all_faces=False):
   nonlocal applying
-  if manual or src is None:return
+  if applying or manual or src is None:return
   try:
-   if max(roi.shape[:2])>2400:raise ValueError('请先将人脸区域缩小至 2400 像素以内，以减少内存占用。')
-   args=roi,land,[v.get() for v in values],spots.copy(),tints.current()
+   remember()
+   selected=sorted(included) if all_faces else [idx]
+   if not selected:
+    tip.config(text='请先勾选要合并的人脸');return
+   if any(max(prepare_bounds(im,boxes[i])[2].shape[:2])>2400 for i in selected):
+    raise ValueError('人脸区域过大，请缩小选区或先调整照片尺寸。')
+   tasks=[(boxes[i],drafts[i]) for i in selected]
    def save_result():
-    out=edit(*args);cv.imencode('.png',out)[1].tofile('result.png');pathlib.Path('pos.txt').write_text('%d,%d'%(x0,y0))
+    # Composite only the edited regions. Gaps between distant faces need not be processed.
+    areas=[prepare_bounds(im,box) for box,_ in tasks]
+    left=min(x for x,y,r in areas);top=min(y for x,y,r in areas)
+    right=max(x+r.shape[1] for x,y,r in areas);bottom=max(y+r.shape[0] for x,y,r in areas)
+    out=im[top:bottom,left:right].copy()
+    for (box,params),(x,y,r) in zip(tasks,areas):
+     patch=out[y-top:y-top+r.shape[0],x-left:x-left+r.shape[1]]
+     patch[:]=edit(patch,points(im,box)-np.float32([x,y]),*params)
+    cv.imencode('.png',out)[1].tofile('result.png')
+    pathlib.Path('pos.txt').write_text('%d,%d'%(left,top))
    applying=True;root.attributes('-disabled',True);tip.config(text='正在按原始尺寸处理，请稍候…');future=pool.submit(save_result)
    def finish():
     nonlocal applying
@@ -153,15 +198,26 @@ def run():
  r=row();push(r,'一键美颜',lambda:preset(0));push(r,'清透',lambda:preset(1));push(r,'淡妆',lambda:preset(2));push(r,'归零',lambda:preset(-1));values=[]
  for name in labels:
   v=tk.IntVar();values.append(v);r=tk.Frame(frame,bg='#222c3d');r.pack(fill='x',expand=True);tk.Label(r,text=name,width=9,fg='white',bg='#222c3d').pack(side='left');tk.Scale(r,orient="horizontal",showvalue=False,bg="#222c3d",highlightthickness=0,from_=0,to=100,length=158,variable=v,command=delay).pack(side='left');tk.Label(r,textvariable=v,width=4,fg='#76e8ce',bg='#222c3d').pack(side='left')
- tints=ttk.Combobox(frame,state='readonly',values=['口红 · 玫瑰','口红 · 珊瑚','口红 · 梅子']);tints.current(0);tints.pack(fill='x');tints.bind('<<ComboboxSelected>>',delay);note('点击预览中的痘点或斑点可局部修补\n切换人脸会清空点修，请先应用').pack();r=row();compare=push(r,'按住对比',lambda:None);compare.bind('<ButtonPress-1>',compare_start);compare.bind('<ButtonRelease-1>',compare_end);push(r,'取消',root.destroy);push(r,'应用',apply).config(bg='#16796e');canvas.bind('<Button-1>',down);canvas.bind('<B1-Motion>',lambda e:(canvas.delete('box'),canvas.create_rectangle(*start,e.x,e.y,outline='#76e8ce',tags='box')) if manual and start else None);canvas.bind('<ButtonRelease-1>',up);canvas.bind('<Configure>',repaint);root.update_idletasks();preset(0);tip.config(text='正在本机检测人脸…');repaint()
+ tints=ttk.Combobox(frame,state='readonly',values=['口红 · 玫瑰','口红 · 珊瑚','口红 · 梅子']);tints.current(0);tints.pack(fill='x');tints.bind('<<ComboboxSelected>>',delay);note('点击预览点修 · 切换人脸保留设置').pack()
+ tk.Checkbutton(frame,text='将当前人脸加入合并',variable=checked,command=toggle,bg='#222c3d',fg='white',selectcolor='#16796e').pack()
+ r=row();compare=push(r,'按住对比',lambda:None);compare.bind('<ButtonPress-1>',compare_start);compare.bind('<ButtonRelease-1>',compare_end);push(r,'取消',root.destroy);push(r,'应用当前',apply);merge=push(r,'合并已选 (0)',lambda:apply(True));merge.config(bg='#16796e');
+ canvas.bind('<Button-1>',down);canvas.bind('<B1-Motion>',lambda e:(canvas.delete('box'),canvas.create_rectangle(*start,e.x,e.y,outline='#76e8ce',tags='box')) if manual and start else None);canvas.bind('<ButtonRelease-1>',up);canvas.bind('<Configure>',repaint);root.update_idletasks();preset(0);tip.config(text='正在本机检测人脸…');repaint()
  def ready():
   if not det.done():root.after(25,ready);return
-  if manual or src is not None:return
   try:boxes.extend(det.result())
   except Exception:pass
+  if manual or src is not None:return
   choose(0) if boxes else mark()
   if sys.argv[-1]=='test':
-   choose(1);preset(1);draw();root.after(550,apply)
+   assert image_point((155,110),(5,10),(300,200))==(.5,.5)
+   checked.set(True);toggle()
+   spots.append((.32,.47));preset(2);tints.current(2)
+   choose(1);assert not spots and not checked.get();preset(1);checked.set(True);toggle()
+   if len(boxes)>2:choose(2);assert not checked.get() and included=={0,1}
+   choose(0);assert checked.get() and spots==[(.32,.47)] and tints.current()==2 and [v.get() for v in values]==presets[2]
+   choose(1);assert [v.get() for v in values]==presets[1]
+   draw();root.after(550,lambda:apply(True))
+ root.bind('<Escape>',lambda e:choose(idx) if manual and src is not None else None)
  ready()
  try:root.mainloop()
  finally:pool.shutdown(wait=True,cancel_futures=True)
@@ -178,7 +234,16 @@ if __name__=='__main__':
   tmp=pathlib.Path.cwd()/uuid4().hex;tmp.mkdir(mode=0o755)
   if tmp.exists():
    prev=os.getcwd();os.chdir(tmp)
-   try:run();assert cv.imread('result.png') is not None;print('preview and apply PASS')
+   try:
+    run();result=cv.imread('result.png');assert result is not None
+    left,top=map(int,pathlib.Path('pos.txt').read_text().split(','))
+    expected=im.copy()
+    for box,params in zip(boxes,[(presets[2],[(.32,.47)],2),(presets[1],[],0)]):
+     xx,yy,reg,pt=prepare(im,box);view=expected[yy:yy+reg.shape[0],xx:xx+reg.shape[1]]
+     view[:]=edit(view,pt,*params)
+    actual=im.copy();actual[top:top+result.shape[0],left:left+result.shape[1]]=result
+    assert np.array_equal(actual,expected),'unexpected merged pixels'
+    print('per-face state, explicit selection and merged pixels PASS')
    finally:
     os.chdir(prev)
     for f in tmp.iterdir():f.unlink()
