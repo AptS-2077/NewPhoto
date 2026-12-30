@@ -4,7 +4,8 @@ os.environ['ORT_DISABLE_TELEMETRY']='1'
 import cv2 as cv,numpy as np,onnxruntime as ort
 from PIL import Image,ImageTk
 import tkinter as tk
-from tkinter import ttk,messagebox
+from tkinter import ttk,messagebox,simpledialog
+import json,tempfile
 cv.setNumThreads(2)
 ort.disable_telemetry_events()
 opt=ort.SessionOptions(); opt.intra_op_num_threads=2
@@ -59,6 +60,27 @@ def prepare(im,box):
 def image_point(pos, offset, displayed):
  # Normalized coordinates are independent of the quick preview resolution.
  return tuple((v-o)/size for v,o,size in zip(pos,offset,displayed))
+
+def read_presets(path):
+ if not path.exists():return {}
+ items=json.loads(path.read_text(encoding='utf8'))
+ if not isinstance(items,dict):raise ValueError('预设库格式错误')
+ for name,pair in items.items():
+  if not isinstance(pair,list) or len(pair)!=2:raise ValueError('预设格式错误：'+name)
+  params,color=pair
+  if not isinstance(params,list) or len(params)!=len(labels) or not all(type(v) is int and 0<=v<=100 for v in params):
+   raise ValueError('预设参数错误：'+name)
+  if type(color) is not int or not 0<=color<3:raise ValueError('口红色号错误：'+name)
+ return items
+
+def write_presets(path,items):
+ path.parent.mkdir(parents=True,exist_ok=True)
+ stream=tempfile.NamedTemporaryFile(mode='w',encoding='utf8',dir=path.parent,delete=False)
+ tmp=pathlib.Path(stream.name)
+ try:
+  with stream:json.dump(items,stream,ensure_ascii=False)
+  tmp.replace(path)
+ finally:tmp.unlink(missing_ok=True)
 
 def run():
  root=tk.Tk();
@@ -198,7 +220,46 @@ def run():
  r=row();push(r,'一键美颜',lambda:preset(0));push(r,'清透',lambda:preset(1));push(r,'淡妆',lambda:preset(2));push(r,'归零',lambda:preset(-1));values=[]
  for name in labels:
   v=tk.IntVar();values.append(v);r=tk.Frame(frame,bg='#222c3d');r.pack(fill='x',expand=True);tk.Label(r,text=name,width=9,fg='white',bg='#222c3d').pack(side='left');tk.Scale(r,orient="horizontal",showvalue=False,bg="#222c3d",highlightthickness=0,from_=0,to=100,length=158,variable=v,command=delay).pack(side='left');tk.Label(r,textvariable=v,width=4,fg='#76e8ce',bg='#222c3d').pack(side='left')
- tints=ttk.Combobox(frame,state='readonly',values=['口红 · 玫瑰','口红 · 珊瑚','口红 · 梅子']);tints.current(0);tints.pack(fill='x');tints.bind('<<ComboboxSelected>>',delay);note('点击预览点修 · 切换人脸保留设置').pack()
+ library=pathlib.Path(os.getenv('LOCALAPPDATA') or pathlib.Path.home())/'NewPhoto'/'beauty-presets.json'
+ if sys.argv[-1]=='test':library=pathlib.Path.cwd()/'test-presets.json'
+ def save_style():
+  name=simpledialog.askstring('保存个人预设','预设名称（1～32字）',parent=root)
+  if name is None:return
+  name=name.strip()
+  if not 1<=len(name)<=32:
+   messagebox.showwarning('名称无效','请输入 1～32 个字符',parent=root);return
+  try:
+   items=read_presets(library)
+   if name in items and not messagebox.askyesno('覆盖预设','替换「'+name+'」？',parent=root):return
+   items[name]=[[v.get() for v in values],tints.current()]
+   write_presets(library,items);tip.config(text='个人预设已保存')
+  except (OSError,ValueError) as exc:messagebox.showerror('保存失败',str(exc),parent=root)
+ def restore_style(pair):
+  for v,value in zip(values,pair[0]):v.set(value)
+  tints.current(pair[1]);delay()
+ def remove_style(name):
+  if not messagebox.askyesno('删除个人预设','删除「'+name+'」？',parent=root):return
+  try:
+   items=read_presets(library);items.pop(name,None);write_presets(library,items)
+   tip.config(text='个人预设已删除')
+  except (OSError,ValueError) as exc:messagebox.showerror('删除失败',str(exc),parent=root)
+ def refresh_styles():
+  menu.delete(0,'end');remove_menu.delete(0,'end')
+  menu.add_command(label='保存当前参数…',command=save_style)
+  try:items=read_presets(library)
+  except (OSError,ValueError):
+   menu.add_command(label='预设库读取失败',state='disabled');return
+  if items:
+   menu.add_cascade(label='删除预设',menu=remove_menu);menu.add_separator()
+  for name,pair in sorted(items.items()):
+   menu.add_command(label=name,command=lambda pair=pair:restore_style(pair))
+   remove_menu.add_command(label=name,command=lambda name=name:remove_style(name))
+ styles=tk.Frame(frame,bg='#222c3d');styles.pack(fill='x')
+ tints=ttk.Combobox(styles,state='readonly',width=13,values=['口红 · 玫瑰','口红 · 珊瑚','口红 · 梅子']);tints.current(0);tints.pack(side='left',fill='x',expand=True);tints.bind('<<ComboboxSelected>>',delay)
+ picker=ttk.Menubutton(styles,text='个人预设');picker.pack(side='right')
+ menu=tk.Menu(picker,tearoff=False,postcommand=refresh_styles);picker.config(menu=menu)
+ remove_menu=tk.Menu(menu,tearoff=False)
+ note('点击预览点修 · 切换人脸保留设置').pack()
  tk.Checkbutton(frame,text='将当前人脸加入合并',variable=checked,command=toggle,bg='#222c3d',fg='white',selectcolor='#16796e').pack()
  r=row();compare=push(r,'按住对比',lambda:None);compare.bind('<ButtonPress-1>',compare_start);compare.bind('<ButtonRelease-1>',compare_end);push(r,'取消',root.destroy);push(r,'应用当前',apply);merge=push(r,'合并已选 (0)',lambda:apply(True));merge.config(bg='#16796e');
  canvas.bind('<Button-1>',down);canvas.bind('<B1-Motion>',lambda e:(canvas.delete('box'),canvas.create_rectangle(*start,e.x,e.y,outline='#76e8ce',tags='box')) if manual and start else None);canvas.bind('<ButtonRelease-1>',up);canvas.bind('<Configure>',repaint);root.update_idletasks();preset(0);tip.config(text='正在本机检测人脸…');repaint()
@@ -209,6 +270,15 @@ def run():
   if manual or src is not None:return
   choose(0) if boxes else mark()
   if sys.argv[-1]=='test':
+   assert read_presets(library)=={}
+   write_presets(library,{'日常':[presets[1],1]})
+   write_presets(library,{'日常':[presets[2],2]})
+   refresh_styles();menu.invoke('end')
+   assert [v.get() for v in values]==presets[2] and tints.current()==2
+   items=read_presets(library);del items['日常'];write_presets(library,items)
+   assert not read_presets(library)
+   refresh_styles();assert menu.index('end')==0
+   print('personal presets save/overwrite/restore/delete PASS')
    assert image_point((155,110),(5,10),(300,200))==(.5,.5)
    checked.set(True);toggle()
    spots.append((.32,.47));preset(2);tints.current(2)

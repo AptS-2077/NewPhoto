@@ -22,6 +22,7 @@ partial class Studio {
    using(var image=state.Draw(original,int.MaxValue)){
     image.Save(Path.Combine(dir,"input.png"),ImageFormat.Png);
     var info=new ProcessStartInfo(Environment.GetEnvironmentVariable("NEWPHOTO_PYTHON") ?? Path.Combine(home,@".venv\Scripts\python.exe"),"-I \""+Path.Combine(home,"portrait_local.py")+"\""){WorkingDirectory=dir,UseShellExecute=false,CreateNoWindow=true};
+    if(File.Exists(EnginePath())){info.FileName=EnginePath();info.Arguments="portrait";}
     UseWaitCursor=false;
     using(var proc=Process.Start(info))using(var wait=new Form{Text="NewPhoto",Font=Font,BackColor=side,ForeColor=Color.White,StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(398,126),ControlBox=false,FormBorderStyle=FormBorderStyle.FixedDialog})using(var timer=new Timer{Interval=300}){
      Txt(wait,"正在使用离线美颜，请在独立窗口应用或取消。",12,8,375,46);

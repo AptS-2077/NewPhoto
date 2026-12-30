@@ -73,7 +73,7 @@ partial class Studio {
  void EndSlide(){if(sliding){sliding=false;Record();}}
  void NewHistory(){history.Clear();step=-1;saved=CaptureState();Record();if(before!=null)before.Dispose();before=Render(1280);}
  void Record(){var cur=CaptureState();if(!restoring&&!sliding&&(step<0||!cur.Same(history[step]))){history.RemoveRange(step+1,history.Count-step-1);history.Add(cur);if(history.Count>101)history.RemoveAt(0);step=history.Count-1;}
-  undo.Enabled=step>0;redo.Enabled=step+1<history.Count;dirty=!cur.Same(saved);ShowSize();}
+  undo.Enabled=step>0;redo.Enabled=step+1<history.Count;dirty=!cur.Same(saved);ShowSize();ScheduleDraft();}
  void MoveStep(int d){if(busy||step+d<0||step+d>=history.Count)return;step+=d;var cur=history[step];restoring=true;changing=true;
   try{faces=cur.patches;region=cur.area;turn=cur.rotation;mirror=cur.flip;crop.SelectedIndex=cur.aspect;Tone(cur.brightness,cur.contrast,cur.saturation);}finally{restoring=false;changing=false;}}
  void RefreshPic(){if(changing)return;SelectMode(false);var old=preview;view.Image=preview=Render(1280);if(old!=null)old.Dispose();Record();}
@@ -94,7 +94,7 @@ partial class Studio {
   }finally{if(File.Exists(tmp))File.Delete(tmp);}}
  void Save(){using(var d=new SaveFileDialog{Filter="PNG 图片|*.png|JPEG 图片|*.jpg;*.jpeg",FileName="NewPhoto-"+DateTime.Now.ToString("yyyyMMdd-HHmmss"),AddExtension=true})if(d.ShowDialog()==DialogResult.OK){
   string ext=Path.GetExtension(d.FileName).ToLowerInvariant();if(ext!=".png"&&ext!=".jpg"&&ext!=".jpeg")throw new Exception("请选择 PNG 或 JPG 文件名。");
-  using(var b=Render(int.MaxValue))Export(b,d.FileName,ext!=".png",true);saved=CaptureState();dirty=false;status.Text="已保存   ·   "+d.FileName;}}
+  using(var b=Render(int.MaxValue))Export(b,d.FileName,ext!=".png",true);saved=CaptureState();dirty=false;RememberExport(d.FileName);status.Text="已保存   ·   "+d.FileName;}}
  static string ConvertOne(Settings settings,string file,string dest,int number,bool jpeg,int limit){
   string path=Path.Combine(dest,number.ToString("D3")+"-"+Path.GetFileNameWithoutExtension(file)+(jpeg?".jpg":".png"));
   using(var photo=Decode(file))using(var result=settings.Draw(photo,limit))Export(result,path,jpeg,false);return path;
