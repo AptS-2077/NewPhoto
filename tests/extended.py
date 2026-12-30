@@ -103,6 +103,55 @@ def image_plugin(transport):
     return manifest['entrypoints'][0]['entry_format_id'], output.getvalue()
 
 
+def check_result_preview(owner, other, asset_id, original):
+    url = f'/assets/{asset_id}/preview'
+    result_url = url + '?result=true'
+    path = ROOT / '.cache' / DATABASE_NAME / 'previews' / f'{asset_id}.webp'
+    # Check disk before the first GET: encoding belongs to task completion, not the read path.
+    preview = path.read_bytes()
+    modified = path.stat().st_mtime_ns
+    suite.expect(preview[:4] == b'RIFF' and preview[8:12] == b'WEBP' and b'VP8 ' in preview)
+    suite.expect(len(preview) <= 200 * 1024)
+    suite.expect(suite.Client().request('GET', result_url, raw=True)[0] == 401)
+    suite.expect(other.request('GET', result_url, raw=True)[0] == 404)
+    for _ in range(2):
+        status, data, headers = owner.request('GET', result_url, raw=True)
+        suite.expect(status == 200 and data == preview and headers['Content-Type'] == 'image/webp')
+        suite.expect(int(headers['Content-Length']) == len(preview) and 'no-store' in headers['Cache-Control'])
+    suite.expect(path.stat().st_mtime_ns == modified)
+    status, thumbnail, headers = owner.request('GET', url + '?thumb=true', raw=True)
+    suite.expect(status == 200 and headers['Content-Type'] == 'image/png' and thumbnail != original)
+    suite.expect(owner.request('GET', url, raw=True)[:2] == (200, original))
+    # A legacy or missing preview must not cause an original-sized fallback or a new encode.
+    path.unlink()
+    status, data, headers = owner.request('GET', result_url, raw=True)
+    suite.expect(status == 200 and data == thumbnail and headers['Content-Type'] == 'image/png')
+    suite.expect(not path.exists())
+    status, data, headers = owner.request('GET', f'/assets/{asset_id}/download', raw=True)
+    suite.expect(status == 200 and data == original and headers['Content-Disposition'].startswith('attachment;'))
+
+
+def check_preview_write_failure(owner, model, original):
+    # This server uses a fresh database and a private data directory. A regular file in
+    # place of the preview directory makes writes fail even when tests run as root.
+    directory = ROOT / '.cache' / DATABASE_NAME / 'previews'
+    backup = directory.with_name('previews-backup')
+    directory.rename(backup)
+    try:
+        directory.touch(exist_ok=False)
+        task = suite.wait_task(owner, suite.submit(owner, suite.task_body(owner, model)))
+    finally:
+        if directory.is_file():
+            directory.unlink()
+        backup.rename(directory)
+    suite.expect(task['status'] == 'succeeded', task)
+    url = '/assets/' + task['assets'][0]['id']
+    suite.expect(owner.request('GET', url + '/download', raw=True)[:2] == (200, original))
+    thumb = owner.request('GET', url + '/preview?thumb=true', raw=True)
+    suite.expect(thumb[0] == 200 and thumb[1] != original)
+    suite.expect(owner.request('GET', url + '/preview?result=true', raw=True)[:2] == thumb[:2])
+
+
 def check_image_input(admin, generate_model):
     fixture = json.loads((ROOT / 'examples/image-to-image/golden-fixture.json').read_text('utf8'))
     png = urllib.request.urlopen(suite.MOCK + '/fixture.png', timeout=5).read()
@@ -140,6 +189,11 @@ def check_image_input(admin, generate_model):
     generated = suite.wait_task(owner, suite.submit(owner, suite.task_body(owner, generate_model)))
     suite.expect(generated['mode'] == 't2i' and generated['status'] == 'succeeded' and not generated['reference_assets'])
     generated_id = generated['assets'][0]['id']
+    suite.expect(owner.request('GET', f'/assets/{reference_id}/preview?result=true', raw=True)[0] == 404)
+    suite.check('Result preview: WebP persisted once, authorized reads, PNG fallback and original download',
+                lambda: check_result_preview(owner, other, generated_id, png))
+    suite.check('Result preview write failure does not lose original or fail task',
+                lambda: check_preview_write_failure(owner, generate_model, png))
     one = [{'id': reference_id}]
     base = suite.task_body(owner, models[0], mode='i2i', references=one, prompt=fixture['prompt'])
     request_headers = lambda: {'Idempotency-Key': str(uuid.uuid4())}
@@ -192,6 +246,15 @@ def run():
     suite.BASE = ENV['NEWPHOTO_PUBLIC_ORIGIN']
     suite.check('I2I migration upgrades and reverts a populated V1 database', migration_round_trip)
     subprocess.run([str(EXECUTABLE), 'admin', 'create', '--username', 'clean-admin'], cwd=ROOT, env=ENV, check=True, capture_output=True)
+    # Exercise the actual startup sweep: old unreferenced original, fresh sidecar.
+    data_dir = ROOT / '.cache' / DATABASE_NAME
+    orphan_id = uuid.uuid4()
+    orphan = data_dir / 'images' / f'{orphan_id}.bin'
+    sidecar = data_dir / 'previews' / f'{orphan_id}.webp'
+    sidecar.parent.mkdir(exist_ok=True)
+    orphan.write_bytes(b'old')
+    os.utime(orphan, (time.time() - 90000,) * 2)
+    sidecar.write_bytes(b'fresh')
     log = (ROOT / '.cache/isolated-server.log').open('ab')
     process = subprocess.Popen([str(EXECUTABLE), 'serve'], cwd=ROOT, env=ENV, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
     try:
@@ -202,6 +265,8 @@ def run():
             except OSError:
                 time.sleep(.1)
         admin = suite.Client().login('clean-admin', suite.PASSWORD)
+        suite.check('Result preview removed alongside orphan original',
+                    lambda: suite.expect(not orphan.exists() and not sidecar.exists()))
         suite.check('D01 clean native database migration, CLI administrator and first login', lambda: suite.expect(not admin.ok('GET', '/admin/models')['items'] and not admin.ok('GET', '/admin/plugins')['items'] and len(admin.ok('GET', '/entry-formats')['items']) == 2))
         root_holder = [admin]
         suite.check('A11 concurrent cross-deletion preserves a live administrator', lambda: root_holder.__setitem__(0, concurrent_admin_changes(root_holder[0], 'DELETE')))

@@ -4,6 +4,7 @@ mod config;
 mod error;
 mod net;
 mod plugins;
+mod preview;
 mod quota;
 mod registry;
 mod state;

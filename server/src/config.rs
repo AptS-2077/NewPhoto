@@ -11,6 +11,7 @@ pub struct Config {
     pub origin: String,
     pub secure_cookie: bool,
     pub data_dir: PathBuf,
+    pub preview: crate::preview::Preview,
     pub web_dir: PathBuf,
     pub allowed_hosts: HashSet<String>,
     pub result_hosts: HashSet<String>,
@@ -63,12 +64,25 @@ impl Config {
                     crate::quota::MAX_UNITS
                 )
             })?;
+        let data_dir = PathBuf::from(read("NEWPHOTO_DATA_DIR", "data"));
+        let preview = match std::env::var_os("NEWPHOTO_CONFIG_FILE") {
+            Some(path) => crate::preview::Preview::load(std::path::Path::new(&path))?,
+            None => {
+                let file = data_dir.join("preview.toml");
+                if file.try_exists()? {
+                    crate::preview::Preview::load(&file)?
+                } else {
+                    Default::default()
+                }
+            }
+        };
         Ok(Self {
             database_url: std::env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             bind: read("NEWPHOTO_BIND", "127.0.0.1:8080"),
             origin: origin.trim_end_matches('/').into(),
             secure_cookie,
-            data_dir: read("NEWPHOTO_DATA_DIR", "data").into(),
+            data_dir,
+            preview,
             web_dir: read("NEWPHOTO_WEB_DIR", "web/dist").into(),
             allowed_hosts: host_set("NEWPHOTO_ALLOWED_UPSTREAMS"),
             result_hosts: host_set("NEWPHOTO_RESULT_HOSTS"),

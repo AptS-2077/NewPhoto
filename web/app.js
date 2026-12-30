@@ -541,7 +541,7 @@ async function pollActiveTask() {
   const { task } = await api(`/tasks/${state.activeTask}`);
   const canvas = find('#result-canvas'); const footer = find('#generation-progress'); footer.hidden = false;
   if (task.assets?.length) {
-    const asset = task.assets[0]; if (canvas.dataset.asset !== asset.id) { canvas.replaceChildren(node('img', { class: 'result-image', src: `/api/v1/assets/${asset.id}/preview`, alt: task.request.prompt })); canvas.dataset.asset = asset.id; }
+    const asset = task.assets[0]; if (canvas.dataset.asset !== asset.id) { canvas.replaceChildren(node('img', { class: 'result-image', src: `/api/v1/assets/${asset.id}/preview?result=true`, alt: task.request.prompt })); canvas.dataset.asset = asset.id; }
   } else canvas.replaceChildren(node('div', { class: 'canvas-empty' }, terminal.has(task.status) ? null : node('div', { class: 'spinner' }), node('h3', {}, statusNames[task.status]), node('p', {}, task.message || '任务由服务器执行，请稍候。'), node('span', { class: 'hint-pill' }, httpLabel(task.latest_upstream))));
   footer.replaceChildren(node('div', {}, taskBadge(task.status), node('p', { 'data-elapsed-base': task.elapsed_ms, 'data-elapsed-clock': performance.now(), 'data-elapsed-live': String(!terminal.has(task.status)) }, `已耗时 ${duration(task.elapsed_ms)}`), node('p', {}, httpLabel(task.latest_upstream))), node('div', { class: 'row-actions' }, button('任务详情', () => taskDetail(task.id)), ...task.assets.map(asset => downloadButton(asset.id))));
   const finished = terminal.has(task.status) && !state.activeTaskTerminal;
