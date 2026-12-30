@@ -63,18 +63,38 @@ pub async fn cleanup_unreferenced(app: &App) -> ApiResult<()> {
     sqlx::query("DELETE FROM assets WHERE id=ANY($1) AND NOT EXISTS (SELECT 1 FROM task_reference_assets WHERE asset_id=assets.id)")
         .bind(&candidates).execute(&mut *transaction).await?;
     transaction.commit().await?;
-    for directory in ["images", "thumbnails", "receipts", "plugins"] {
-        let mut entries = tokio::fs::read_dir(app.config.data_dir.join(directory)).await?;
+    for directory in ["images", "thumbnails", "receipts", "plugins", "previews"] {
+        let mut entries = match tokio::fs::read_dir(app.config.data_dir.join(directory)).await {
+            Err(error)
+                if directory == "previews" && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            other => other?,
+        };
         while let Some(entry) = entries.next_entry().await? {
             if !entry.file_type().await?.is_file() {
                 continue;
             }
             let metadata = entry.metadata().await?;
             let age = metadata.modified()?.elapsed().unwrap_or_default();
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            // A preview is written only after its original. Remove a missing
+            // original's sidecar even if that sidecar is younger than 24h.
+            if directory == "previews"
+                && let Some(stem) = filename.strip_suffix(".webp")
+                && let Ok(id) = Uuid::parse_str(stem)
+            {
+                if !tokio::fs::try_exists(app.config.data_dir.join(format!("images/{id}.bin")))
+                    .await?
+                {
+                    remove_preview(&app.config.data_dir, id).await?;
+                }
+                continue;
+            }
             if age < std::time::Duration::from_secs(86400) {
                 continue;
             }
-            let filename = entry.file_name().to_string_lossy().into_owned();
             let key = format!("{directory}/{filename}");
             let temporary = filename.ends_with(".tmp");
             let orphan = if matches!(directory, "images" | "thumbnails") && !temporary {
@@ -89,10 +109,25 @@ pub async fn cleanup_unreferenced(app: &App) -> ApiResult<()> {
             };
             if temporary || orphan {
                 tokio::fs::remove_file(entry.path()).await?;
+                if directory == "images"
+                    && let Some(stem) = filename.strip_suffix(".bin")
+                    && let Ok(id) = Uuid::parse_str(stem)
+                {
+                    remove_preview(&app.config.data_dir, id).await?;
+                }
             }
         }
     }
     Ok(())
+}
+fn preview_key(id: Uuid) -> String {
+    format!("previews/{id}.webp")
+}
+async fn remove_preview(root: &std::path::Path, id: Uuid) -> std::io::Result<()> {
+    match tokio::fs::remove_file(root.join(preview_key(id))).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 pub async fn atomic_write(app: &App, key: &str, bytes: &[u8]) -> ApiResult<()> {
     let path = app.config.data_dir.join(key);
@@ -138,7 +173,9 @@ async fn save_image(
         .acquire_owned()
         .await
         .map_err(|_| ApiError::validation("图片处理已关闭"))?;
-    let (bytes, thumbnail, mime, width, height) =
+    let preview_config =
+        (kind == "result" && app.config.preview.enabled).then(|| app.config.preview.clone());
+    let (bytes, thumbnail, mime, width, height, result_preview) =
         tokio::task::spawn_blocking(move || -> ApiResult<_> {
             let _permit = permit;
             let format = image::guess_format(&bytes)
@@ -171,7 +208,28 @@ async fn save_image(
                 .write_to(&mut thumbnail, ImageFormat::Png)
                 .map_err(|_| ApiError::validation("缩略图编码失败"))?;
             let (width, height) = decoded.dimensions();
-            Ok((bytes, thumbnail.into_inner(), mime, width, height))
+            // Reuse the validated decode and the existing bounded image worker.
+            let result_preview = preview_config.and_then(|config| {
+                match std::panic::catch_unwind(|| config.encode(&decoded)) {
+                    Ok(Ok(bytes)) => Some(bytes),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "result preview encoding failed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("result preview encoder panicked");
+                        None
+                    }
+                }
+            });
+            Ok((
+                bytes,
+                thumbnail.into_inner(),
+                mime,
+                width,
+                height,
+                result_preview,
+            ))
         })
         .await
         .map_err(|_| ApiError::validation("图片处理失败"))??;
@@ -231,6 +289,11 @@ async fn save_image(
     };
     atomic_write(app, &key, &object).await?;
     atomic_write(app, &thumbnail_key, &preview).await?;
+    if let Some(data) = result_preview
+        && let Err(error) = atomic_write(app, &preview_key(id), &data).await
+    {
+        tracing::warn!(%id, ?error, "cannot persist result preview; using gallery thumbnail");
+    }
     sqlx::query("INSERT INTO assets(id,user_id,task_id,kind,object_key,thumbnail_key,digest,mime,width,height,byte_size) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
         .bind(id).bind(user_id).bind(task_id).bind(kind).bind(key).bind(thumbnail_key).bind(digest)
         .bind(mime).bind(width as i32).bind(height as i32).bind(byte_size as i64).execute(&mut *transaction).await?;
@@ -440,13 +503,14 @@ pub async fn upload(
 #[derive(Default, Deserialize)]
 pub struct PreviewQuery {
     pub thumb: Option<bool>,
+    pub result: Option<bool>,
 }
 async fn read(
     app: &App,
     auth: Auth,
     id: Uuid,
     download: bool,
-    thumbnail: bool,
+    query: PreviewQuery,
 ) -> ApiResult<Response> {
     let row = sqlx::query("SELECT * FROM assets WHERE id=$1")
         .bind(id)
@@ -471,16 +535,34 @@ async fn read(
         )
         .await?;
     }
-    let key: String = row.get(if thumbnail {
-        "thumbnail_key"
+    let result = query.result.unwrap_or(false);
+    if result && row.get::<&str, _>("kind") != "result" {
+        return Err(ApiError::missing());
+    }
+    let thumbnail = query.thumb.unwrap_or(false);
+    let compressed = if result && !thumbnail && app.config.preview.enabled {
+        tokio::fs::read(app.config.data_dir.join(preview_key(id)))
+            .await
+            .ok()
     } else {
-        "object_key"
-    });
-    let bytes = object_bytes(app, &key, row.get::<&str, _>("kind") == "reference").await?;
-    let mime = if thumbnail {
-        "image/png".to_string()
+        None
+    };
+    let (bytes, mime) = if let Some(bytes) = compressed {
+        (bytes, String::from("image/webp"))
     } else {
-        row.get::<String, _>("mime")
+        let thumbnail = thumbnail || result;
+        let key: String = row.get(if thumbnail {
+            "thumbnail_key"
+        } else {
+            "object_key"
+        });
+        let bytes = object_bytes(app, &key, row.get::<&str, _>("kind") == "reference").await?;
+        let mime = if thumbnail {
+            "image/png".to_string()
+        } else {
+            row.get::<String, _>("mime")
+        };
+        (bytes, mime)
     };
     let length = bytes.len();
     let mut response = Body::from(bytes).into_response();
@@ -518,12 +600,12 @@ pub async fn preview(
     Path(id): Path<Uuid>,
     Query(query): Query<PreviewQuery>,
 ) -> ApiResult<Response> {
-    read(&app, auth, id, false, query.thumb.unwrap_or(false)).await
+    read(&app, auth, id, false, query).await
 }
 pub async fn download(
     State(app): State<App>,
     auth: Auth,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
-    read(&app, auth, id, true, false).await
+    read(&app, auth, id, true, PreviewQuery::default()).await
 }

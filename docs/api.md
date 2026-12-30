@@ -23,6 +23,7 @@
 | GET | /tasks/{id}/upstream-requests | 各阶段脱敏 HTTP 记录 |
 | GET | /images | 生成结果；与任务相同的读取规则 |
 | GET | /usage | 本人本周期配额，见“生成配额” |
+| GET | /assets/{id}/preview?result=true | 仅生成结果：授权 WebP 预览，不可用时返回 PNG 缩略图，不回退原图 |
 | GET | /assets/{id}/preview?thumb=true | 授权图片/缩略图；禁止静态旁路 |
 | GET | /assets/{id}/download | 下载权限；正确图片 Content-Type、attachment 文件名 |
 | GET/POST | /admin/users | 管理员列表/创建用户 |
@@ -176,3 +177,24 @@ installed_pending 跨 F5、登录、服务重启保持，不自动激活。
 定义格式见 `schemas/manifest-v1.json`、`schemas/entry-definition-v1.json`。
 仅允许受限字段来源、结构化常量、multipart 资产槽、RFC 6901 响应映射，
 恰好一个 URL/Base64/二进制成果；无脚本、任意文件、远程 Schema 或私网旁路。
+
+## 生成结果预览
+
+生成页只请求 `?result=true`。不带参数的 `/preview`、图库 `?thumb=true` 和 `/download` 的行为不变；同时指定两种预览时优先缩略图。结果预览遵循相同的所有权、权限和管理员审计规则，非结果资产返回 404。
+
+默认无需配置。如需修改，在 `NEWPHOTO_DATA_DIR` 下创建 `preview.toml`（容器内 `/app/data/preview.toml`），或用 `NEWPHOTO_CONFIG_FILE` 指定 TOML 文件路径，重启后生效。显式指定的文件必须存在。未指定的字段使用以下默认值：
+
+```toml
+[image.preview]
+enabled = true
+format = "webp"
+max_width = 1280
+max_height = 1280
+quality = 75
+min_quality = 40
+target_size_kb = 200
+```
+
+目前仅支持 WebP。宽、高分别为 1–4096，质量为 1–100 且最低质量不超过初始质量，目标为 1–25600 KiB。保存结果时复用原图解码，在原有并发限制内等比缩小、不放大；先逐步降低质量，再降低分辨率，最多编码 10 次，进一步缩放时长边不小于 256 像素。目标不是硬上限，仍超标时取已编码的最小版本。
+
+预览独立存入 `previews/{id}.webp`，不更改原图或图库缩略图。读取不触发编码；历史图片、关闭功能、编码或写入失败时使用已有 PNG 缩略图。调整参数仅影响新生成的预览。后台清理删除孤立原图时一并删除对应预览，手动移走原图后在下次清理时移除残余预览。
