@@ -101,7 +101,20 @@ function formDialog(title, fields, operation, label = '保存') {
   const form = node('form', { id: 'object-form' }, fields);
   const error = node('p', { class: 'error-text', role: 'alert', hidden: true }); form.append(error);
   const submit = node('button', { type: 'submit', form: form.id, class: 'primary' }, label);
-  form.addEventListener('submit', event => { event.preventDefault(); busy(form, async () => { submit.disabled = true; errorText(error); try { await operation(form); } catch (failure) { if (!failure.cancelled) errorText(error, failure.message); } finally { submit.disabled = false; } }); });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    busy(form, async () => {
+      submit.disabled = true;
+      errorText(error);
+      try { await operation(form); }
+      catch (failure) {
+        if (!failure.cancelled && form.isConnected) {
+          errorText(error, failure.message);
+          error.scrollIntoView({ block: 'center', container: 'nearest' });
+        }
+      } finally { submit.disabled = false; }
+    });
+  });
   return dialog(title, form, [button('取消', () => find('#modal').close()), submit]);
 }
 function confirmAction(title, message, label, operation) {
@@ -212,6 +225,8 @@ async function taskDetail(id) {
   const content = node('div'); loading(content); dialog('任务详情', content);
   try {
     const [result, upstream] = await Promise.all([api(`/tasks/${id}`), api(`/tasks/${id}/upstream-requests`)]);
+    // The shared dialog may now belong to another form.
+    if (!content.isConnected) return;
     const task = result.task;
     const pairs = [['任务 ID', task.id], ['模式', modeLabel[task.mode || 't2i']], ['上游用量', task.usage ? Object.entries(task.usage).map(([key, amount]) => `${usageLabels[key]} ${amount}`).join(' · ') : '上游未提供'], ['状态', statusNames[task.status]], ['配额', quotaCost(task)], ['错误码', task.error_code], ['提示词', task.request.prompt], ['模型', task.model_display_name], ['创建时间', timestamp(task.created_at)], ['开始时间', timestamp(task.started_at)], ['结束时间', timestamp(task.ended_at)], ['排队耗时', duration(task.queue_ms)], ['执行耗时', duration(task.execution_ms)], ['总耗时', duration(task.total_ms ?? task.elapsed_ms)], ['显示时区', Intl.DateTimeFormat().resolvedOptions().timeZone], ['说明', task.message]];
     content.replaceChildren(node('dl', { class: 'detail-grid' }, pairs.flatMap(([name, value]) => [node('dt', {}, name), node('dd', {}, value || '—')])), node('h2', { class: 'section-divider' }, '上游通信记录'));
